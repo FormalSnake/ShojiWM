@@ -1028,7 +1028,7 @@ impl ShojiWM {
             .space
             .element_location(window)
             .map(|loc| {
-                let geometry = window.geometry();
+                let geometry = crate::handlers::settled_geometry(window);
                 WindowPositionSnapshot {
                     x: (loc.x + geometry.loc.x) as f64,
                     y: (loc.y + geometry.loc.y) as f64,

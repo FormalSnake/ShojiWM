@@ -369,6 +369,80 @@ impl CommittedGeometryOrigin {
     }
 }
 
+/// What a toplevel's size was made of at a commit.
+#[derive(Clone, Copy, PartialEq)]
+struct SizeCommit {
+    /// The window geometry the client set, clamped to nothing.
+    declared: Option<Rectangle<i32, Logical>>,
+    /// What its surfaces cover.
+    bbox: Rectangle<i32, Logical>,
+}
+
+/// The client size a toplevel settled on, kept in the window's user data.
+///
+/// Chromium acks a configure with a commit that sets the new window geometry and still has the
+/// old buffer, and draws the new size with the next one. `Window::geometry` clamps the first to
+/// the buffer: grown one way and shrunk the other, that is a size the client never had, and a
+/// config that follows the sizes of clients takes it for one they picked. Until either changes
+/// again the size stays what it was.
+#[derive(Default)]
+struct SettledSize(Mutex<Option<(SizeCommit, Size<i32, Logical>)>>);
+
+impl SettledSize {
+    /// `clamped` is the size of the geometry less what the surfaces do not cover.
+    fn commit(&self, commit: SizeCommit, clamped: Size<i32, Logical>) {
+        let mut settled = self.0.lock().unwrap();
+        let size = match *settled {
+            Some((last, size)) if last == commit => size,
+            Some((last, size))
+                if last.bbox == commit.bbox
+                    && commit
+                        .declared
+                        .is_some_and(|declared| !commit.bbox.contains_rect(declared)) =>
+            {
+                size
+            }
+            _ => clamped,
+        };
+        *settled = Some((commit, size));
+    }
+
+    fn get(&self) -> Option<Size<i32, Logical>> {
+        self.0.lock().unwrap().map(|(_, size)| size)
+    }
+}
+
+/// The geometry of `window` at the size its client settled on.
+pub(crate) fn settled_geometry(window: &smithay::desktop::Window) -> Rectangle<i32, Logical> {
+    let mut geometry = window.geometry();
+    if let Some(size) = window
+        .user_data()
+        .get::<SettledSize>()
+        .and_then(SettledSize::get)
+    {
+        geometry.size = size;
+    }
+    geometry
+}
+
+fn settle_size(window: &smithay::desktop::Window) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    let declared = with_states(toplevel.wl_surface(), |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+    });
+    window.user_data().insert_if_missing(SettledSize::default);
+    if let Some(settled) = window.user_data().get::<SettledSize>() {
+        let bbox = window.bbox();
+        settled.commit(SizeCommit { declared, bbox }, window.geometry().size);
+    }
+}
+
 /// The `Space` location that keeps a window's client rect still when its geometry origin moves.
 ///
 /// ShojiWM stores a window's location as its surface origin, which is the client rect's origin
@@ -688,6 +762,7 @@ impl CompositorHandler for ShojiWM {
         if let Some((window, source_damage)) = pending_source_damage {
             self.window_scene_generation = self.window_scene_generation.wrapping_add(1);
             window.on_commit();
+            settle_size(&window);
             // Before the snapshot below, which derives the window position from the location.
             self.keep_client_origin_across_geometry_change(&window);
             // Title / app_id may have changed via xdg_toplevel set_title /
@@ -1107,6 +1182,36 @@ mod tests {
 
     fn point(x: i32, y: i32) -> Point<i32, Logical> {
         (x, y).into()
+    }
+
+    #[test]
+    fn a_geometry_ahead_of_its_buffer_is_not_a_size_the_client_settled_on() {
+        let settled = SettledSize::default();
+        let commit = |declared: (i32, i32), buffer: (i32, i32)| {
+            let declared = Rectangle::from_size(declared.into());
+            let bbox = Rectangle::from_size(buffer.into());
+            let clamped = declared.intersection(bbox).unwrap_or(bbox).size;
+            settled.commit(
+                SizeCommit {
+                    declared: Some(declared),
+                    bbox,
+                },
+                clamped,
+            );
+            let size = settled.get().unwrap();
+            (size.w, size.h)
+        };
+        assert_eq!(commit((300, 200), (300, 200)), (300, 200));
+        // Chromium: the geometry, then the buffer.
+        assert_eq!(commit((400, 150), (300, 200)), (300, 200));
+        assert_eq!(commit((400, 150), (300, 200)), (300, 200), "a frame later");
+        assert_eq!(commit((420, 140), (300, 200)), (300, 200), "told again");
+        assert_eq!(commit((420, 140), (420, 140)), (420, 140));
+        // Shrunk, the old buffer covers the new geometry.
+        assert_eq!(commit((320, 120), (420, 140)), (320, 120));
+        // One whose geometry is never covered is what it covers.
+        assert_eq!(commit((500, 500), (400, 300)), (400, 300));
+        assert_eq!(commit((500, 500), (350, 300)), (350, 300));
     }
 
     #[test]

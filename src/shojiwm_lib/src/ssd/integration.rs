@@ -3021,21 +3021,20 @@ impl ShojiWM {
                             // `managed_client_rect_for_state(cached.tree,
                             // cached.managed_window, _, cached.layout_scale)` is
                             // *by construction* equal to `cached.client_rect` — the
-                            // function's result for managed windows depends only on
-                            // `(tree, managed_window.rect, scale)`, all of which are
-                            // exactly the inputs the cached rect was derived from,
-                            // and for unmanaged windows the function returns the
-                            // fallback (which `snapshot_changed` would have caught
-                            // separately). Skipping it avoids the up-to-4-iteration
+                            // function's result for rect-driven windows depends only
+                            // on `(tree, managed_window.rect, scale)`, all of which
+                            // are exactly the inputs the cached rect was derived
+                            // from. Skipping it avoids the up-to-4-iteration
                             // probe-layout loop per window per redraw, which was
                             // the dominant CPU cost during heavy client commits
                             // (ufo-test at 4K@120Hz: ~25% of CPU in the SSD layout
                             // path).
-                            // A rect-driven window's result does not read the
-                            // fallback either, so it holds after a move too.
+                            // Any other window's result is its live client rect,
+                            // which costs nothing to read. The cached snapshot's
+                            // position does not stand in for it: a refresh can store
+                            // a new snapshot and leave the layout to the next one.
                             if !cached.client_rect_potentially_stale
-                                && (cached.snapshot.position == snapshot.position
-                                    || managed_client_rect_ignores_fallback(&cached.managed_window))
+                                && managed_client_rect_ignores_fallback(&cached.managed_window)
                             {
                                 return Ok(cached.client_rect);
                             }
@@ -3501,6 +3500,12 @@ impl ShojiWM {
                         let started_at = Instant::now();
                         let previous_root =
                             transformed_root_rect(cached.layout.root.rect, cached.visual_transform);
+                        // Its own commit is the only word of a size it picked, and
+                        // no change to the composition or the managed window comes
+                        // with it.
+                        let client_resized =
+                            !managed_client_rect_ignores_fallback(&cached.managed_window)
+                                && cached.client_rect != cached_effective_client_rect;
                         if runtime_dirty_debug_enabled() || minimize_debug {
                             info!(
                                 window_id = %snapshot_id,
@@ -3621,7 +3626,7 @@ impl ShojiWM {
                             );
                         }
                         pre_advance_actions.extend(std::mem::take(&mut evaluation.actions));
-                        if evaluation.managed_window_only {
+                        if evaluation.managed_window_only && !client_resized {
                             if force_async_asset_refresh {
                                 // Text and icons rasterize asynchronously, and the
                                 // refresh after they arrive is the only one that picks
@@ -3781,6 +3786,7 @@ impl ShojiWM {
                         let composition_unchanged =
                             evaluation.node.is_none() && evaluation.node_patches.is_empty();
                         let shader_uniform_fast_path = !force_async_asset_refresh
+                            && !client_resized
                             && (composition_uniform_only || evaluation.window_effect_uniform_only)
                             && (composition_uniform_only || composition_unchanged)
                             && evaluation.transform == cached.static_visual_transform
@@ -3857,7 +3863,16 @@ impl ShojiWM {
                         let label_debug = label_debug_enabled();
                         let cached_label_summary =
                             label_debug.then(|| summarize_tree_labels(&cached.tree));
-                        let tree_update = {
+                        // Both leave the composition out when nothing in it changed.
+                        let tree_update = if composition_unchanged
+                            && (evaluation.managed_window_only
+                                || evaluation.window_effect_uniform_only)
+                        {
+                            CachedTreeUpdate {
+                                changed: false,
+                                layout_equivalent: true,
+                            }
+                        } else {
                             timescope::scope!("ssd window apply tree update");
                             apply_cached_tree_update(
                                 &mut cached.tree,
@@ -3895,13 +3910,9 @@ impl ShojiWM {
                         }
                         cached.window_effects = next_window_effects;
 
-                        if !tree_update.changed {
-                            if !has_active_animation {
-                                cached.visual_transform = next_transform;
-                            }
-                            cached.static_visual_transform = next_transform;
-                        } else {
-                            let layout_equivalent = tree_update.layout_equivalent;
+                        if tree_update.changed || client_resized {
+                            let layout_equivalent =
+                                tree_update.layout_equivalent && !client_resized;
                             layout_equivalent_state = Some(layout_equivalent);
                             if layout_equivalent {
                                 {
@@ -4108,11 +4119,11 @@ impl ShojiWM {
                                         suggested_window_offset(&cached.layout);
                                 }
                             }
-                            if !has_active_animation {
-                                cached.visual_transform = next_transform;
-                            }
-                            cached.static_visual_transform = next_transform;
                         }
+                        if !has_active_animation {
+                            cached.visual_transform = next_transform;
+                        }
+                        cached.static_visual_transform = next_transform;
                         let rebuild_ms = rebuild_started_at.elapsed().as_secs_f64() * 1000.0;
                         let finalize_started_at = Instant::now();
                         {
@@ -5033,7 +5044,7 @@ impl ShojiWM {
 
     fn window_client_rect(&self, window: &Window) -> Option<LogicalRect> {
         let loc = self.space.element_location(window)?;
-        let geometry = window.geometry();
+        let geometry = crate::handlers::settled_geometry(window);
         if geometry.size.w <= 0 || geometry.size.h <= 0 {
             return None;
         }

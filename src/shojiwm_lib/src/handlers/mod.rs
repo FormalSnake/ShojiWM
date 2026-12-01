@@ -1,4 +1,5 @@
 mod compositor;
+pub(crate) use compositor::settled_geometry;
 mod fractional_scale;
 mod layer_shell;
 pub(crate) mod xdg_shell;
