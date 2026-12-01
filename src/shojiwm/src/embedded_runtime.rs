@@ -1575,6 +1575,7 @@ impl ShojiRuntimeBridge {
                 idle: flags & (1 << 3) != 0,
                 interactive: flags & (1 << 4) != 0,
                 force_rect_size: flags & (1 << 5) != 0,
+                client_size: None,
                 tiled: flags & (1 << 6) != 0,
                 allow_tearing,
                 confine_pointer: flags & (1 << 13) != 0,

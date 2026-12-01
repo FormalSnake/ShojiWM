@@ -872,6 +872,11 @@ pub struct ManagedWindowState {
     pub interactive: bool,
     #[serde(default)]
     pub force_rect_size: bool,
+    /// `ManagedWindow::client_size` in shojiwm_rs, which the TS bridge does
+    /// not carry: the size the client is configured to while
+    /// `force_rect_size` is off, in place of the rect less the decorations.
+    #[serde(default)]
+    pub client_size: Option<(i32, i32)>,
     #[serde(default)]
     pub tiled: bool,
     /// Per-window tearing permission set from the TS config (`<ManagedWindow allowTearing>`).
@@ -922,6 +927,7 @@ impl Default for ManagedWindowState {
             idle: false,
             interactive: true,
             force_rect_size: false,
+            client_size: None,
             tiled: false,
             allow_tearing: None,
             confine_pointer: false,

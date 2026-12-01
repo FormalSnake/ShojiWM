@@ -5124,6 +5124,7 @@ impl ShojiWM {
                 current_client,
                 window_id,
                 last_configured_client_size,
+                told_client_size,
                 rect_override_target_raw,
             )) = ({
                 timescope::scope!("ssd apply managed window state");
@@ -5182,6 +5183,9 @@ impl ShojiWM {
                     current_client,
                     window_id,
                     last_configured_client_size,
+                    managed
+                        .client_size
+                        .filter(|_| !managed.force_rect_size),
                     rect_override_target_raw,
                 ))
             })
@@ -5284,6 +5288,8 @@ impl ShojiWM {
                     // in the first configure: a config takes back a size it
                     // told a mapped window this way.
                     (0, 0)
+                } else if let Some(size) = told_client_size {
+                    size
                 } else if let Some(final_root) = active_rect_override_target {
                     let final_client = managed_client_rect_from_current_insets(
                         current_root,

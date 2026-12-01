@@ -669,6 +669,7 @@ pub struct ManagedWindow {
     idle: Option<Prop<bool>>,
     interactive: Option<Prop<bool>>,
     force_rect_size: Option<Prop<bool>>,
+    client_size: Option<Prop<Option<(i32, i32)>>>,
     tiled: Option<Prop<bool>>,
     allow_tearing: Option<Prop<bool>>,
     confine_pointer: Option<Prop<bool>>,
@@ -706,6 +707,11 @@ managed_props! {
     interactive: bool,
     /// Configure the client to exactly the rect size.
     force_rect_size: bool,
+    /// The size the client is told while the rect's is not forced on it.
+    /// `None` tells it the rect less the decorations, whose edges are whole
+    /// physical pixels: at a fractional scale that is not the rect a config
+    /// grew from a client size by the edges' logical widths.
+    client_size: Option<(i32, i32)>,
     tiled: bool,
     /// Allow tearing page flips while the window is scanned out directly.
     allow_tearing: bool,
@@ -773,6 +779,7 @@ impl ManagedWindow {
             idle,
             interactive: read(&self.interactive).unwrap_or(true),
             force_rect_size: read(&self.force_rect_size).unwrap_or(false),
+            client_size: read(&self.client_size).flatten(),
             tiled: read(&self.tiled).unwrap_or(false),
             allow_tearing: read(&self.allow_tearing),
             confine_pointer: read(&self.confine_pointer).unwrap_or(false),
