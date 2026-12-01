@@ -115,7 +115,7 @@ struct LabelMeasurer {
 impl TextRasterizer {
     pub fn new(async_job_sender: Option<AsyncAssetJobSender>) -> Self {
         Self {
-            font_system: FontSystem::new(),
+            font_system: crate::fonts::system(),
             swash_cache: SwashCache::new(),
             async_job_sender,
             async_buffers: HashMap::new(),
@@ -365,7 +365,7 @@ impl TextRasterizer {
 impl LabelMeasurer {
     fn new() -> Self {
         Self {
-            font_system: FontSystem::new(),
+            font_system: crate::fonts::system(),
             cache: HashMap::new(),
         }
     }

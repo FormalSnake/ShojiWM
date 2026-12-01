@@ -79,11 +79,6 @@ impl RuntimeKeyBindingEntry {
                 self.shortcut.clone(),
             ));
         }
-        if shortcut.mouse_button.is_some() && self.on != RuntimeKeyBindingPhase::Press {
-            return Err(RuntimeKeyBindingParseError::MouseButtonRequiresPress(
-                self.shortcut.clone(),
-            ));
-        }
         let is_key = !shortcut.is_modifier_only()
             && shortcut.wheel_direction.is_none()
             && shortcut.mouse_button.is_none();
@@ -208,8 +203,14 @@ impl CompiledRuntimeKeyBinding {
             && self.shortcut.matches_wheel(direction, modifiers)
     }
 
-    pub fn matches_mouse_button(&self, button: u32, modifiers: &ModifiersState) -> bool {
-        self.phase == RuntimeKeyBindingPhase::Press
+    /// Either phase of a button is matched as the button goes down.
+    pub fn matches_mouse_button(
+        &self,
+        phase: RuntimeKeyBindingPhase,
+        button: u32,
+        modifiers: &ModifiersState,
+    ) -> bool {
+        self.phase == phase
             && self.shortcut.mouse_button == Some(button)
             && self.shortcut.modifiers_match(modifiers)
     }
@@ -302,8 +303,6 @@ pub enum RuntimeKeyBindingParseError {
     ModifierOnlyRequiresRelease(String),
     #[error("mouse-wheel shortcut `{0}` is only valid with `on: \"press\"`")]
     WheelRequiresPress(String),
-    #[error("mouse-button shortcut `{0}` is only valid with `on: \"press\"`")]
-    MouseButtonRequiresPress(String),
     #[error("`within` on `{0}` only applies to modifier-only tap bindings")]
     WithinRequiresTap(String),
     #[error("`repeat` on `{0}` only applies to a key with `on: \"press\"`")]
@@ -742,31 +741,33 @@ mod tests {
     }
 
     #[test]
-    fn side_buttons_require_press_and_exact_modifiers() {
+    fn side_buttons_require_their_phase_and_exact_modifiers() {
         let modifiers = ModifiersState {
             logo: true,
             ..Default::default()
         };
+        let phases = [
+            RuntimeKeyBindingPhase::Press,
+            RuntimeKeyBindingPhase::Release,
+        ];
         for (name, code) in [("MouseBack", 275), ("mouseforward", 276)] {
             let shortcut = format!("Super+{name}");
-            let binding = entry(&shortcut, RuntimeKeyBindingPhase::Press)
-                .compile()
-                .unwrap();
-            assert!(!binding.shortcut.is_modifier_only());
-            assert!(binding.matches_mouse_button(code, &modifiers));
-            assert!(!binding.matches_mouse_button(272, &modifiers));
-            assert!(!binding.matches_mouse_button(code, &ModifiersState::default()));
-            assert!(!binding.matches_mouse_button(
-                code,
-                &ModifiersState {
-                    shift: true,
-                    ..modifiers
-                },
-            ));
-            assert!(matches!(
-                entry(&shortcut, RuntimeKeyBindingPhase::Release).compile(),
-                Err(RuntimeKeyBindingParseError::MouseButtonRequiresPress(_)),
-            ));
+            for (phase, other) in [(phases[0], phases[1]), (phases[1], phases[0])] {
+                let binding = entry(&shortcut, phase).compile().unwrap();
+                assert!(!binding.shortcut.is_modifier_only());
+                assert!(binding.matches_mouse_button(phase, code, &modifiers));
+                assert!(!binding.matches_mouse_button(other, code, &modifiers));
+                assert!(!binding.matches_mouse_button(phase, 272, &modifiers));
+                assert!(!binding.matches_mouse_button(phase, code, &ModifiersState::default()));
+                assert!(!binding.matches_mouse_button(
+                    phase,
+                    code,
+                    &ModifiersState {
+                        shift: true,
+                        ..modifiers
+                    },
+                ));
+            }
         }
         for shortcut in [
             "MouseBack+MouseForward",

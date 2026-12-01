@@ -82,6 +82,12 @@ in the config, the compositor only reports events through `PopupHandlers`
   `surface_under` returns `None` there (after the upper layer-shell layers),
   so clients under a popup lose the pointer; `decoration_under` /
   `decoration_interaction_targets_under` route to the popup's window.
+- `window_id_under` (cursor position, gestures, touch) is the popup's window
+  over an interactive popup.
+- A window wholly off an output keeps drawing there while one of its open
+  popups is on it: `window_intersects_output` and `windows_top_to_bottom_all`
+  count `open_popup_bounds()`, and so does the fullscreen fast path's search
+  for what covers the fullscreen window.
 - `PopupInfo` (`popup::popups`): anchor rect, areas (own bounds + open nested
   interactive popups), enclosing popup ids; nested popups inherit the
   outermost layer.

@@ -154,7 +154,7 @@ pub use shojiwm_lib::runtime_api::{self, *};
 pub use shojiwm_lib::ssd;
 /// Config types the compositor consumes (outputs, input, processes, ...).
 pub use shojiwm_lib::{
-    config, cursor, frame_pacing, keyboard_layout, runtime_debug, runtime_input,
+    config, cursor, fonts, frame_pacing, keyboard_layout, runtime_debug, runtime_input,
     runtime_input_grab, runtime_key_binding, runtime_pointer_region, runtime_process,
     runtime_workspace,
 };

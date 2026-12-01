@@ -1,5 +1,6 @@
 //! A `non_consuming` binding runs and leaves its key or its mouse button to
-//! the client; a binding without it takes the event.
+//! the client; a binding without it takes the event. A mouse button's release
+//! binding runs as the button comes up, whoever had the press.
 
 mod common;
 
@@ -53,6 +54,15 @@ fn setup() {
         .key
         .bind_with("click", "MouseLeft", leaves(), fired("click"));
     COMPOSITOR.key.bind("side", "MouseBack", fired("side"));
+    for (id, button) in [
+        ("click-up", "MouseLeft"),
+        ("side-up", "MouseBack"),
+        ("super-click-up", "Super+MouseLeft"),
+    ] {
+        COMPOSITOR
+            .key
+            .bind_with(id, button, leaves().on_release(), fired(id));
+    }
     // What the test asks of a window from outside a callback is collected
     // on the scheduler's next turn, and a timer keeps it turning.
     set_interval(1.0, || {});
@@ -139,11 +149,14 @@ fn a_non_consuming_binding_runs_and_the_client_still_gets_the_event() {
     click(&mut session, BTN_LEFT);
     assert_eq!(
         (take(&FIRED), take(&BUTTONS)),
-        (vec!["click"], vec![BTN_LEFT])
+        (vec!["click", "click-up"], vec![BTN_LEFT])
     );
 
     click(&mut session, BTN_SIDE);
-    assert_eq!((take(&FIRED), take(&BUTTONS)), (vec!["side"], vec![]));
+    assert_eq!(
+        (take(&FIRED), take(&BUTTONS)),
+        (vec!["side", "side-up"], vec![])
+    );
 }
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for common::Client {

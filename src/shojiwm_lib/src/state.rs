@@ -580,6 +580,9 @@ pub struct ShojiWM {
     pub pointer_buttons_down: HashSet<(String, u32)>,
     /// Buttons, by device, whose press the input grab took.
     pub input_grab_pointer_buttons: HashSet<(String, u32)>,
+    /// The buttons that are down, whoever had the press, each with the
+    /// release bindings of the modifiers it went down with.
+    pub(crate) pointer_presses: HashMap<(String, u32), Vec<String>>,
     /// Keys whose last press the keyboard filter took. A key leaves it with
     /// its release, or with the release of every key its keyboard holds when
     /// the keyboard goes away or the session leaves its VT
@@ -2149,6 +2152,7 @@ impl ShojiWM {
             consumed_pointer_buttons: HashSet::new(),
             pointer_buttons_down: HashSet::new(),
             input_grab_pointer_buttons: HashSet::new(),
+            pointer_presses: HashMap::new(),
             consumed_keys: HashSet::new(),
             keyboard_devices: HashMap::new(),
             modifier_tap: Default::default(),
@@ -5346,7 +5350,10 @@ impl ShojiWM {
                     .get(window)
                     .filter(|decoration| decoration.managed_window.managed)
                 {
-                    Some(decoration) => Some(self.window_visual_bounds(window, decoration)),
+                    Some(decoration) => Some(decoration.open_popup_bounds().into_iter().fold(
+                        self.window_visual_bounds(window, decoration),
+                        crate::backend::window::union_rect,
+                    )),
                     None => self.window_bbox_rect(window),
                 };
                 (window.clone(), bounds)
@@ -5408,7 +5415,11 @@ impl ShojiWM {
                 return false;
             }
             let rect = self.window_visual_bounds(window, decoration);
-            return logical_rect_intersects_output(rect, output_geo);
+            return logical_rect_intersects_output(rect, output_geo)
+                || decoration
+                    .open_popup_bounds()
+                    .into_iter()
+                    .any(|popup| logical_rect_intersects_output(popup, output_geo));
         }
 
         let Some(rect) = self.window_bbox_rect(window) else {

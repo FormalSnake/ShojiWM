@@ -36,8 +36,7 @@ Combine modifiers and a key with `+`:
 - **Mouse buttons:** `MouseLeft` (`BTN_LEFT`, 272), `MouseRight` (`BTN_RIGHT`,
   273), `MouseMiddle` (`BTN_MIDDLE`, 274), and the side buttons `MouseBack`
   (`BTN_SIDE`, 275) and `MouseForward` (`BTN_EXTRA`, 276). Names are
-  case-insensitive and use the default `on: "press"` phase. Release-only
-  button bindings are rejected.
+  case-insensitive and take either phase.
 - **Mouse wheel:** `WheelScrollUp`, `WheelScrollDown`, `WheelScrollLeft`,
   `WheelScrollRight`. Wheel shortcuts fire on discrete mouse-wheel events;
   touchpad scrolling remains continuous and is forwarded normally. Wheel
@@ -107,6 +106,10 @@ second one), or a virtual keyboard clearing it without a key event, as
 `wtype -M alt -k Tab -m alt` does. A bare tap fires it too. `within` does not
 apply. Like other bindings it does not fire while the session is locked or an
 input grab takes the keyboard. In Rust it is `KeyBindOptions::new().on_release().transparent()`.
+
+A mouse button's release binding fires as the button comes up, on the modifiers
+it went down with and wherever the pointer is by then. A binding that consumed
+the press does not keep it from firing.
 
 ### Repeating and locked bindings
 

@@ -6132,6 +6132,7 @@ mod tests {
         let (x, y) = center(submenu);
         assert!(menu.contains(x, y), "the menu covers its open submenu");
         assert!(!menu.anchor_contains(x, y));
+        assert_eq!(nested.bounds(), submenu);
         let (x, y) = center(anchor);
         assert!(menu.anchor_contains(x, y) && menu.has_interest(x, y));
 

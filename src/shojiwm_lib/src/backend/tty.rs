@@ -1110,6 +1110,10 @@ pub(crate) fn fullscreen_scanout_window(
         space
             .element_geometry(window)
             .is_some_and(|geometry| geometry.intersection(output_geo).is_some())
+            || decoration
+                .open_popup_bounds()
+                .into_iter()
+                .any(|popup| crate::state::logical_rect_intersects_output(popup, output_geo))
     }) else {
         return reject("no-window", "no renderable window on output".to_string());
     };

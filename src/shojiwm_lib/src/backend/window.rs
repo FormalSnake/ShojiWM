@@ -806,7 +806,10 @@ pub fn snapshot_bounds(
         .fold(base, union_rect)
 }
 
-fn union_rect(a: crate::ssd::LogicalRect, b: crate::ssd::LogicalRect) -> crate::ssd::LogicalRect {
+pub(crate) fn union_rect(
+    a: crate::ssd::LogicalRect,
+    b: crate::ssd::LogicalRect,
+) -> crate::ssd::LogicalRect {
     let left = a.x.min(b.x);
     let top = a.y.min(b.y);
     let right = a.x.saturating_add(a.width).max(b.x.saturating_add(b.width));

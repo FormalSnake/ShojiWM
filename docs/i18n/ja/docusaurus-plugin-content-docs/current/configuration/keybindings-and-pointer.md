@@ -36,7 +36,7 @@ COMPOSITOR.key.bind('terminal', 'Super+T', () => {
 - **マウスボタン:** `MouseLeft`（`BTN_LEFT`、272）、`MouseRight`（`BTN_RIGHT`、273）、
   `MouseMiddle`（`BTN_MIDDLE`、274）と、サイドボタンの `MouseBack`（`BTN_SIDE`、275）、
   `MouseForward`（`BTN_EXTRA`、276）。名前の大文字と小文字は区別せず、発火タイミングは
-  デフォルトの `on: "press"` です。`on: "release"` のボタンバインドは無効になります。
+  `on: "press"` と `on: "release"` のどちらも使えます。
 - **マウスホイール:** `WheelScrollUp`・`WheelScrollDown`・`WheelScrollLeft`・
   `WheelScrollRight`。ホイールショートカットはマウスホイールの段階的なスクロールで
   発火します。タッチパッドのスクロールは連続的なままで、通常どおりアプリケーションに

@@ -34,6 +34,7 @@ pub mod cursor;
 pub mod debug_backtrace;
 pub mod dnd;
 pub mod drawing;
+pub mod fonts;
 pub mod foreign_toplevel;
 pub mod frame_pacing;
 pub mod gamma_control;

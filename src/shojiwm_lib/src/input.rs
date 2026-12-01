@@ -2145,6 +2145,13 @@ impl ShojiWM {
                 let button_state = event.state();
 
                 let button_key = (event.device().id(), button);
+                if button_state == ButtonState::Released
+                    && let Some(bindings) = self.pointer_presses.remove(&button_key)
+                {
+                    for binding_id in bindings {
+                        self.run_runtime_key_binding(&binding_id, false);
+                    }
+                }
                 // The client never saw the intercepted press; do not send its release,
                 // even if Super was released or the session was locked in between.
                 if button_state == ButtonState::Released
@@ -2220,13 +2227,21 @@ impl ShojiWM {
                 }
 
                 if button_state == ButtonState::Pressed {
-                    let binding = self
-                        .runtime_key_bindings
-                        .iter()
-                        .find(|binding| {
-                            binding.matches_mouse_button(button, &self.current_keyboard_modifiers)
+                    use crate::runtime_key_binding::RuntimeKeyBindingPhase;
+                    let modifiers = self.current_keyboard_modifiers;
+                    let bindings = &self.runtime_key_bindings;
+                    let matching = |phase| {
+                        bindings.iter().filter(move |binding| {
+                            binding.matches_mouse_button(phase, button, &modifiers)
                         })
+                    };
+                    let on_release: Vec<String> = matching(RuntimeKeyBindingPhase::Release)
+                        .map(|binding| binding.id.clone())
+                        .collect();
+                    let binding = matching(RuntimeKeyBindingPhase::Press)
+                        .next()
                         .map(|binding| (binding.id.clone(), binding.non_consuming));
+                    self.pointer_presses.insert(button_key.clone(), on_release);
                     if let Some((binding_id, non_consuming)) = binding {
                         if non_consuming {
                             self.run_runtime_key_binding(&binding_id, false);
@@ -3185,8 +3200,14 @@ impl ShojiWM {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        // Only a held button ends the grab again.
-        if !pointer.is_grabbed() || self.runtime_input_grab.is_some() || self.session_lock_active {
+        // Only a held button ends the grab again. A press on a decoration or a
+        // popup is the compositor's, with no grab of a client's for it.
+        let held = pointer.is_grabbed()
+            || self
+                .pointer_presses
+                .keys()
+                .any(|(_, button)| *button == 0x110);
+        if !held || self.runtime_input_grab.is_some() || self.session_lock_active {
             return;
         }
         let Some(location) = self.space.element_location(window) else {
@@ -3194,7 +3215,8 @@ impl ShojiWM {
         };
         let rect = smithay::utils::Rectangle::new(location, window.geometry().size);
         let event_rect = self.managed_resize_initial_rect(window, rect);
-        let start_data = compositor_pointer_grab_start_data(None, 0x110, pointer.current_location());
+        let start_data =
+            compositor_pointer_grab_start_data(None, 0x110, pointer.current_location());
         let mut grab = MoveSurfaceGrab::start(
             start_data,
             window.clone(),
@@ -3732,11 +3754,14 @@ impl ShojiWM {
             .cloned()
     }
 
-    /// The id of the window whose surface is the hit target at `pos`: none
-    /// where a layer surface, a decoration or nothing would take a press.
+    /// The id of the window whose surface or interactive popup is the hit
+    /// target at `pos`: none where a layer surface, a decoration or nothing
+    /// would take a press.
     pub fn window_id_under(&self, pos: Point<f64, Logical>) -> Option<String> {
-        let (surface, _) = self.surface_under(pos)?;
-        let window = self.window_for_pointer_surface(&surface)?;
+        let window = match self.surface_under(pos) {
+            Some((surface, _)) => self.window_for_pointer_surface(&surface)?,
+            None => self.ssd_popup_window_under(pos)?,
+        };
         self.window_decorations
             .get(&window)
             .map(|decoration| decoration.snapshot.id.clone())

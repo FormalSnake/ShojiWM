@@ -428,6 +428,21 @@ impl PopupInfo {
         self.areas.iter().any(|area| area.contains_point(point))
     }
 
+    /// What it covers, in global logical pixels, rounded out.
+    pub fn bounds(&self) -> LogicalRect {
+        let area = self.areas[0];
+        let left = self.frame.logical_x(area.x).floor();
+        let top = self.frame.logical_y(area.y).floor();
+        let right = self.frame.logical_x(area.x) + f64::from(self.frame.logical_len(area.width));
+        let bottom = self.frame.logical_y(area.y) + f64::from(self.frame.logical_len(area.height));
+        LogicalRect::new(
+            left as i32,
+            top as i32,
+            (right.ceil() - left) as i32,
+            (bottom.ceil() - top) as i32,
+        )
+    }
+
     /// The global logical point is on the anchor (the popup's parent).
     pub fn anchor_contains(&self, x: f64, y: f64) -> bool {
         self.anchor.contains_point(self.frame.layout_point(x, y))

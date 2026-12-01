@@ -937,6 +937,20 @@ impl WindowDecorationState {
         any(&self.layout.root)
     }
 
+    /// The boxes of its open popups, global logical. They can be on an output
+    /// the window itself is not.
+    pub fn open_popup_bounds(&self) -> Vec<LogicalRect> {
+        if !self.has_popup() {
+            return Vec::new();
+        }
+        self.layout
+            .popups()
+            .iter()
+            .filter(|popup| popup.popup.open)
+            .map(|popup| popup.bounds())
+            .collect()
+    }
+
     /// Whether an open `Auto` / `Manual` popup takes pointer input.
     pub fn has_open_interactive_popup(&self) -> bool {
         fn any(node: &super::ComputedDecorationNode) -> bool {

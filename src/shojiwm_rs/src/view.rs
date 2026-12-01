@@ -154,6 +154,7 @@ enum ElementKind {
     WindowSlot,
     Popup {
         open: Prop<bool>,
+        offset: Prop<f64>,
         popup: PopupNode,
         callbacks: Box<PopupCallbacks>,
     },
@@ -288,8 +289,12 @@ impl Element {
     }
 
     /// Distance of a [`Popup`] from its parent, in logical pixels.
-    pub fn offset(self, value: f64) -> Self {
-        self.popup_option("offset", |popup| popup.offset = value)
+    pub fn offset(mut self, value: impl Into<Prop<f64>>) -> Self {
+        match &mut self.kind {
+            ElementKind::Popup { offset, .. } => *offset = value.into(),
+            _ => tracing::warn!("offset() only applies to Popup"),
+        }
+        self
     }
 
     /// What a [`Popup`] does when it would leave the output (default flip).
@@ -557,6 +562,7 @@ impl Popup {
     pub fn new() -> Element {
         Element::new(ElementKind::Popup {
             open: true.into(),
+            offset: 0.0.into(),
             popup: PopupNode::default(),
             callbacks: Box::default(),
         })
@@ -1195,9 +1201,14 @@ impl MountedNode {
                 }
                 ElementKind::WindowBorder { .. } => DecorationNodeKind::WindowBorder,
                 ElementKind::WindowSlot => DecorationNodeKind::WindowSlot,
-                ElementKind::Popup { open, popup, .. } => DecorationNodeKind::Popup(PopupNode {
+                ElementKind::Popup {
+                    open,
+                    offset,
+                    popup,
+                    ..
+                } => DecorationNodeKind::Popup(PopupNode {
                     open: open.get(),
-                    offset: popup.offset * ui_scale,
+                    offset: offset.get() * ui_scale,
                     ..*popup
                 }),
             };
