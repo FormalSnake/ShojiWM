@@ -26,6 +26,10 @@ use tracing::{error, trace, warn};
 
 use crate::state::ShojiWM;
 
+/// Where a managed X11 window was last told it sits, in X's coordinates.
+#[derive(Default)]
+pub(crate) struct X11Position(pub(crate) std::cell::Cell<Option<Point<i32, Logical>>>);
+
 fn xwayland_popup_debug_enabled() -> bool {
     std::env::var_os("SHOJI_XWAYLAND_POPUP_DEBUG")
         .is_some_and(|value| value != "0" && !value.is_empty())
@@ -229,6 +233,14 @@ impl XwmHandler for ShojiWM {
         _reorder: Option<Reorder>,
     ) {
         let mut geo = window.geometry();
+        // The position stays the one the window was last told: the request's own is the
+        // client's wish, and the geometry's is the surface's origin, not where it is.
+        if let Some(at) = self
+            .find_x11_window(&window)
+            .and_then(|elem| elem.user_data().get::<X11Position>().and_then(|told| told.0.get()))
+        {
+            geo.loc = at;
+        }
         if let Some(w) = w {
             geo.size.w = w as i32;
         }
@@ -255,8 +267,16 @@ impl XwmHandler for ShojiWM {
             );
         }
         if let Some(elem) = self.find_x11_window(&window) {
-            let location = geometry.loc + self.x11_origin();
-            self.space.map_element(elem.clone(), location, false);
+            // A managed window's place is the layout's, which draws it through its transform;
+            // only an unmanaged one goes where X has it.
+            let managed = self
+                .window_decorations
+                .get(&elem)
+                .is_some_and(|decoration| decoration.managed_window.managed);
+            if !managed {
+                let location = geometry.loc + self.x11_origin();
+                self.space.map_element(elem.clone(), location, false);
+            }
             self.update_xwayland_refresh_override_for_window(&elem, "x11-configure-notify");
             self.schedule_redraw();
         }

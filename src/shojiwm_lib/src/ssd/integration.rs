@@ -14,7 +14,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::backend::paint::PaintElementState;
 use crate::backend::visual::RectSnapMode;
-use crate::backend::visual::{inverse_transform_point, transformed_root_rect};
+use crate::backend::visual::{inverse_transform_point, transformed_rect, transformed_root_rect};
 
 /// Margin added on top of `closeAnimationDuration × 2` when deriving a
 /// closing snapshot's watchdog deadline; absorbs scheduler jitter around the
@@ -1166,25 +1166,40 @@ impl ShojiWM {
             self.space.relocate_element(window, location);
             self.schedule_redraw();
         }
-        self.sync_x11_position(window, client_rect);
     }
 
-    /// An X11 client is told where it is, not only its size: a window that only moves would
-    /// keep its old X position, and Wine fits a game to the output that position names.
-    fn sync_x11_position(&self, window: &Window, client_rect: LogicalRect) {
-        let Some(x11) = window.x11_surface() else {
-            return;
-        };
-        if x11.is_override_redirect() {
-            return;
-        }
-        let at = Point::from((client_rect.x, client_rect.y)) - self.x11_origin();
-        let geometry = x11.geometry();
-        if geometry.loc == at || geometry.size.is_empty() {
-            return;
-        }
-        if let Err(error) = x11.configure(Some(Rectangle::new(at, geometry.size))) {
-            warn!(?error, "failed to move managed X11 window");
+    /// Tells each managed X11 window where it is drawn, in X's coordinates. A window is laid out
+    /// at its output's corner and moved into place by its visual transform, and X keeps whatever
+    /// position it was last told: Wine fits a game to the output that position names, and a
+    /// client's own configure request would otherwise put it back at the layout corner.
+    pub(crate) fn sync_x11_positions(&mut self) {
+        let origin = self.x11_origin();
+        for (window, decoration) in &self.window_decorations {
+            let Some(x11) = window.x11_surface() else {
+                continue;
+            };
+            if x11.is_override_redirect() || !decoration.managed_window.managed {
+                continue;
+            }
+            let Some((w, h)) = decoration.last_configured_client_size else {
+                continue;
+            };
+            let drawn = transformed_rect(
+                decoration.client_rect,
+                decoration.layout.root.rect,
+                decoration.visual_transform,
+            );
+            let at = Point::from((drawn.x, drawn.y)) - origin;
+            let told = window
+                .user_data()
+                .get_or_insert(crate::handlers::xwayland::X11Position::default);
+            if told.0.get() == Some(at) {
+                continue;
+            }
+            told.0.set(Some(at));
+            if let Err(error) = x11.configure(Some(Rectangle::new(at, Size::from((w, h))))) {
+                warn!(?error, "failed to move managed X11 window");
+            }
         }
     }
 
@@ -4316,6 +4331,7 @@ impl ShojiWM {
         {
             timescope::scope!("ssd apply managed window rects");
             self.apply_managed_window_rects(&managed_rect_apply_window_ids, false);
+            self.sync_x11_positions();
         }
 
         let closing_pass_started_at = Instant::now();
@@ -5515,6 +5531,12 @@ impl ShojiWM {
                                 window_id, "failed to configure managed X11 window rect"
                             );
                         }
+                        // The corner went with the size; the drawn position follows it.
+                        if let Some(told) =
+                            window.user_data().get::<crate::handlers::xwayland::X11Position>()
+                        {
+                            told.0.set(None);
+                        }
                         if let Some(decoration) = self.window_decorations.get_mut(&window) {
                             decoration.last_configured_client_size = Some(configure_client_size);
                         }
@@ -5523,7 +5545,6 @@ impl ShojiWM {
                         .remove(&window_id);
                 }
             }
-            self.sync_x11_position(&window, desired_client);
             if size_changed || subpixel_size_changed {
                 timescope::scope!("ssd apply managed size rebuild");
                 let window_raster_scale = self.decoration_raster_scale_for_window(&window);
