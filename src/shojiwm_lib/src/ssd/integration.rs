@@ -5486,7 +5486,7 @@ impl ShojiWM {
                 } else if let Some(x11) = window.x11_surface() {
                     if configure_size_changed && configure_client_size != (0, 0) {
                         let placed = Rectangle::<i32, Logical>::new(
-                            Point::from((desired_client.x, desired_client.y)),
+                            Point::from((desired_client.x, desired_client.y)) - self.x11_origin(),
                             Size::from(configure_client_size),
                         );
                         if let Err(error) = x11.configure(Some(placed)) {
@@ -5501,6 +5501,20 @@ impl ShojiWM {
                     }
                     self.pending_xdg_state_configure_window_ids
                         .remove(&window_id);
+                }
+            }
+            // An X11 client is told where it is as well as its size: a move alone leaves X with
+            // the old position, and Wine then fits a game to the output it was on before.
+            if !send_configure
+                && let Some(x11) = window.x11_surface()
+                && !x11.is_override_redirect()
+            {
+                let at = Point::from((desired_client.x, desired_client.y)) - self.x11_origin();
+                let geometry = x11.geometry();
+                if geometry.loc != at && !geometry.size.is_empty() {
+                    if let Err(error) = x11.configure(Some(Rectangle::new(at, geometry.size))) {
+                        warn!(?error, window_id, "failed to move managed X11 window");
+                    }
                 }
             }
             if size_changed || subpixel_size_changed {

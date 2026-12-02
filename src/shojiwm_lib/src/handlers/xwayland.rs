@@ -2,7 +2,7 @@ use std::os::unix::io::OwnedFd;
 
 use smithay::{
     desktop::Window,
-    utils::{Logical, Rectangle},
+    utils::{Logical, Point, Rectangle},
     wayland::{
         selection::{
             SelectionTarget,
@@ -43,6 +43,23 @@ impl ShojiWM {
             .elements()
             .find(|window| window.x11_surface() == Some(surface))
             .cloned()
+    }
+
+    /// Xwayland lays its root window from the top-left corner of the outputs, so an X position
+    /// is a space position less that corner: with the laptop panel off, a desk monitor at 2560,0
+    /// is X's 0,0. Wine picks a game's monitor, and X its pointer, from the X position.
+    pub(crate) fn x11_origin(&self) -> Point<i32, Logical> {
+        let mut corners = self
+            .space
+            .outputs()
+            .filter_map(|output| self.space.output_geometry(output))
+            .map(|geometry| geometry.loc);
+        let Some(first) = corners.next() else {
+            return Point::from((0, 0));
+        };
+        corners.fold(first, |corner, at| {
+            Point::from((corner.x.min(at.x), corner.y.min(at.y)))
+        })
     }
 
     fn x11_place_location(&self) -> (i32, i32) {
@@ -92,7 +109,8 @@ impl XwmHandler for ShojiWM {
         self.install_foreign_toplevel(&smithay_window);
         self.update_xwayland_refresh_override_for_window(&smithay_window, "x11-window-map");
         let bbox = window.geometry();
-        let placed = Rectangle::<i32, Logical>::new((location.0, location.1).into(), bbox.size);
+        let at = Point::from(location) - self.x11_origin();
+        let placed = Rectangle::<i32, Logical>::new(at, bbox.size);
         if let Err(err) = window.configure(Some(placed)) {
             warn!(?err, "failed to configure newly mapped X11 window");
         }
@@ -100,7 +118,7 @@ impl XwmHandler for ShojiWM {
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
-        let location = window.geometry().loc;
+        let location = window.geometry().loc + self.x11_origin();
         if xwayland_popup_debug_enabled() {
             trace!(
                 window = ?window,
@@ -237,7 +255,8 @@ impl XwmHandler for ShojiWM {
             );
         }
         if let Some(elem) = self.find_x11_window(&window) {
-            self.space.map_element(elem.clone(), geometry.loc, false);
+            let location = geometry.loc + self.x11_origin();
+            self.space.map_element(elem.clone(), location, false);
             self.update_xwayland_refresh_override_for_window(&elem, "x11-configure-notify");
             self.schedule_redraw();
         }
