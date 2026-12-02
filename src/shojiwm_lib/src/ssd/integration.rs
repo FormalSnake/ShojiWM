@@ -1197,6 +1197,15 @@ impl ShojiWM {
                 continue;
             }
             told.0.set(Some(at));
+            warn!(
+                managed = ?decoration.managed_window.rect,
+                client = %format_rect(decoration.client_rect),
+                root = %format_rect(decoration.layout.root.rect),
+                transform = ?decoration.visual_transform,
+                ?origin,
+                ?at,
+                "x11 position probe"
+            );
             if let Err(error) = x11.configure(Some(Rectangle::new(at, Size::from((w, h))))) {
                 warn!(?error, "failed to move managed X11 window");
             }
