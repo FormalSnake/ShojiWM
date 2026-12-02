@@ -34,9 +34,7 @@ use smithay::{
                 solid::SolidColorRenderElement,
                 surface::WaylandSurfaceRenderElement,
                 texture::TextureRenderElement,
-                utils::{
-                    Relocate, RelocateRenderElement, RescaleRenderElement, select_dmabuf_feedback,
-                },
+                utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
             },
             gles::{GlesError, GlesFrame, GlesRenderer, GlesTexture},
             utils::{CommitCounter, DamageSet, OpaqueRegions},
@@ -133,6 +131,33 @@ fn with_direct_scanout_setting(
             .difference(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT)
     } else {
         flags
+    }
+}
+
+/// Whether `flags` let a client buffer onto the primary or an overlay plane.
+fn client_planes_allowed(flags: FrameFlags) -> bool {
+    flags.intersects(
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+            | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+            | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT,
+    )
+}
+
+/// The dmabuf feedback for every surface on an output, chosen by what the output allows rather
+/// than by how the last frame placed the surface. A client that gets new feedback reallocates
+/// its swapchain (Vulkan WSI answers the next present `VK_SUBOPTIMAL_KHR`), and NVIDIA shows a
+/// black frame for it. Picking per frame flipped a fullscreen game between the two whenever its
+/// buffer left the primary plane for a frame: a notification over it, a transition, a buffer the
+/// plane test refused. So a surface is offered the scanout tranche for as long as its output can
+/// put client buffers on a plane, and only a change to that setting sends it anything new.
+fn output_dmabuf_feedback(
+    feedback: &SurfaceDmabufFeedback,
+    client_planes: bool,
+) -> &DmabufFeedback {
+    if client_planes {
+        &feedback.scanout
+    } else {
+        &feedback.render
     }
 }
 
@@ -3554,9 +3579,19 @@ mod auto_hdr_tests {
 
 #[cfg(test)]
 mod direct_scanout_setting_tests {
-    use super::{TTY_FRAME_FLAGS, with_direct_scanout_setting};
+    use super::{
+        SurfaceDmabufFeedback, TTY_FRAME_FLAGS, client_planes_allowed, output_dmabuf_feedback,
+        with_direct_scanout_setting,
+    };
     use crate::config::RuntimeOutputConfig;
-    use smithay::backend::drm::compositor::FrameFlags;
+    use smithay::{
+        backend::{
+            allocator::{Format, Fourcc, Modifier},
+            drm::compositor::FrameFlags,
+        },
+        reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
+        wayland::dmabuf::DmabufFeedbackBuilder,
+    };
 
     fn config(direct_scanout: Option<bool>) -> RuntimeOutputConfig {
         serde_json::from_value(serde_json::json!({ "directScanout": direct_scanout })).unwrap()
@@ -3579,6 +3614,57 @@ mod direct_scanout_setting_tests {
             FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT,
             "the cursor plane stays"
         );
+    }
+
+    fn feedback() -> SurfaceDmabufFeedback {
+        let format = |code, modifier| Format { code, modifier };
+        let all = [
+            format(Fourcc::Xrgb8888, Modifier::Linear),
+            format(Fourcc::Xrgb8888, Modifier::from(0x0300_0000_0060_6014)),
+            format(Fourcc::Xrgb8888, Modifier::from(0x0300_0000_00e0_6014)),
+        ];
+        let render = DmabufFeedbackBuilder::new(0, all).build().unwrap();
+        let scanout = DmabufFeedbackBuilder::new(0, all)
+            .add_preference_tranche(0, TrancheFlags::Scanout, all[..2].to_vec(), 4u32..=6)
+            .build()
+            .unwrap();
+        assert!(render != scanout);
+        SurfaceDmabufFeedback { render, scanout }
+    }
+
+    fn client_planes(config: Option<bool>, hdr_encode: bool) -> bool {
+        let config = config.map(|on| self::config(Some(on)));
+        !hdr_encode
+            && client_planes_allowed(with_direct_scanout_setting(
+                TTY_FRAME_FLAGS,
+                config.as_ref(),
+            ))
+    }
+
+    #[test]
+    fn an_output_sends_one_feedback_for_as_long_as_its_setting_holds() {
+        let feedback = feedback();
+        for (config, hdr_encode, scanout) in [
+            (None, false, true),
+            (Some(true), false, true),
+            (Some(false), false, false),
+            (Some(true), true, false),
+        ] {
+            let sent = output_dmabuf_feedback(&feedback, client_planes(config, hdr_encode));
+            let expected = if scanout {
+                &feedback.scanout
+            } else {
+                &feedback.render
+            };
+            assert!(sent == expected, "{config:?} hdr {hdr_encode}");
+        }
+        // A frame that kept the buffer off the primary plane (an overlay over a fullscreen
+        // window drops the primary flag for that frame) leaves the feedback alone.
+        let transient = TTY_FRAME_FLAGS.difference(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY);
+        assert!(client_planes_allowed(transient));
+        assert!(!client_planes_allowed(
+            FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        ));
     }
 }
 
@@ -6652,6 +6738,7 @@ fn render_surface(
             frame_flags,
             state.runtime_output_configs.get(output.name().as_str()),
         );
+        let client_planes = !hdr_encode_active && client_planes_allowed(frame_flags);
         if fullscreen_overlay_visible {
             frame_flags = frame_flags.difference(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY);
         }
@@ -7113,18 +7200,13 @@ fn render_surface(
                 restore_replacements: !result.is_empty && !state.session_lock_active,
             },
         );
+        let dmabuf_feedback =
+            output_dmabuf_feedback(&surface.dmabuf_feedback, client_planes).clone();
         for window in state.space.elements_for_output(&output) {
             window.send_dmabuf_feedback(
                 &output,
                 |_, _| Some(output.clone()),
-                |wl_surface, _| {
-                    select_dmabuf_feedback(
-                        wl_surface,
-                        effective_render_states,
-                        &surface.dmabuf_feedback.render,
-                        &surface.dmabuf_feedback.scanout,
-                    )
-                },
+                |_, _| &dmabuf_feedback,
             );
         }
         for layer in layer_map_for_output(&output)
@@ -7134,14 +7216,7 @@ fn render_surface(
             layer.send_dmabuf_feedback(
                 &output,
                 |_, _| Some(output.clone()),
-                |wl_surface, _| {
-                    select_dmabuf_feedback(
-                        wl_surface,
-                        effective_render_states,
-                        &surface.dmabuf_feedback.render,
-                        &surface.dmabuf_feedback.scanout,
-                    )
-                },
+                |_, _| &dmabuf_feedback,
             );
         }
         if let Some(lock_surface) = session_lock_surface_for_output.as_ref() {
@@ -7149,14 +7224,7 @@ fn render_surface(
                 lock_surface.wl_surface(),
                 &output,
                 |_, _| Some(output.clone()),
-                |wl_surface, _| {
-                    select_dmabuf_feedback(
-                        wl_surface,
-                        effective_render_states,
-                        &surface.dmabuf_feedback.render,
-                        &surface.dmabuf_feedback.scanout,
-                    )
-                },
+                |_, _| &dmabuf_feedback,
             );
         }
         if !result.is_empty {
