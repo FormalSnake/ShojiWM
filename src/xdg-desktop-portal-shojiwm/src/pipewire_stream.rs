@@ -1651,12 +1651,21 @@ fn build_video_format_params(
     Ok(params)
 }
 
+const DEFAULT_FRAMERATE: u32 = 60;
+
 fn build_video_format_param(
     spec: &StreamSpec,
     modifiers: Option<(&[DrmModifier], bool)>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let max_framerate = Fraction {
         num: spec.framerate.max(1),
+        denom: 1,
+    };
+    // A consumer that names no rate fixates the default. Discord (Chromium's capturer) is one:
+    // at the output's 144 Hz it imported and scaled every frame for a stream it sends at 60 at
+    // most, and took most of the GPU from the game being shared. OBS asks for its own rate.
+    let default_framerate = Fraction {
+        num: max_framerate.num.min(DEFAULT_FRAMERATE),
         denom: 1,
     };
     let mut properties = vec![
@@ -1716,7 +1725,7 @@ fn build_video_format_param(
             Value::Choice(ChoiceValue::Fraction(Choice(
                 ChoiceFlags::empty(),
                 ChoiceEnum::Range {
-                    default: max_framerate,
+                    default: default_framerate,
                     min: Fraction { num: 1, denom: 1 },
                     max: max_framerate,
                 },
