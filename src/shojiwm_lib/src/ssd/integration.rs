@@ -1192,7 +1192,7 @@ impl ShojiWM {
             let at = Point::from((drawn.x, drawn.y)) - origin;
             let told = window
                 .user_data()
-                .get_or_insert(crate::handlers::xwayland::X11Position::default);
+                .get_or_insert(crate::handlers::X11Position::default);
             if told.0.get() == Some(at) {
                 continue;
             }
@@ -5533,7 +5533,7 @@ impl ShojiWM {
                         }
                         // The corner went with the size; the drawn position follows it.
                         if let Some(told) =
-                            window.user_data().get::<crate::handlers::xwayland::X11Position>()
+                            window.user_data().get::<crate::handlers::X11Position>()
                         {
                             told.0.set(None);
                         }
