@@ -1166,6 +1166,26 @@ impl ShojiWM {
             self.space.relocate_element(window, location);
             self.schedule_redraw();
         }
+        self.sync_x11_position(window, client_rect);
+    }
+
+    /// An X11 client is told where it is, not only its size: a window that only moves would
+    /// keep its old X position, and Wine fits a game to the output that position names.
+    fn sync_x11_position(&self, window: &Window, client_rect: LogicalRect) {
+        let Some(x11) = window.x11_surface() else {
+            return;
+        };
+        if x11.is_override_redirect() {
+            return;
+        }
+        let at = Point::from((client_rect.x, client_rect.y)) - self.x11_origin();
+        let geometry = x11.geometry();
+        if geometry.loc == at || geometry.size.is_empty() {
+            return;
+        }
+        if let Err(error) = x11.configure(Some(Rectangle::new(at, geometry.size))) {
+            warn!(?error, "failed to move managed X11 window");
+        }
     }
 
     pub fn apply_runtime_handler_invocation(
@@ -5503,20 +5523,7 @@ impl ShojiWM {
                         .remove(&window_id);
                 }
             }
-            // An X11 client is told where it is as well as its size: a move alone leaves X with
-            // the old position, and Wine then fits a game to the output it was on before.
-            if !send_configure
-                && let Some(x11) = window.x11_surface()
-                && !x11.is_override_redirect()
-            {
-                let at = Point::from((desired_client.x, desired_client.y)) - self.x11_origin();
-                let geometry = x11.geometry();
-                if geometry.loc != at && !geometry.size.is_empty() {
-                    if let Err(error) = x11.configure(Some(Rectangle::new(at, geometry.size))) {
-                        warn!(?error, window_id, "failed to move managed X11 window");
-                    }
-                }
-            }
+            self.sync_x11_position(&window, desired_client);
             if size_changed || subpixel_size_changed {
                 timescope::scope!("ssd apply managed size rebuild");
                 let window_raster_scale = self.decoration_raster_scale_for_window(&window);
