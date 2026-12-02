@@ -4,7 +4,6 @@ mod fractional_scale;
 mod layer_shell;
 pub(crate) mod xdg_shell;
 mod xwayland;
-pub(crate) use xwayland::X11Position;
 
 //
 // Wl Seat
