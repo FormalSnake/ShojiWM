@@ -71,6 +71,10 @@ pub struct WaylandWindowSnapshot {
     /// said nothing or `none`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_type: Option<WindowContentType>,
+    /// The window's surface holds an active `keyboard-shortcuts-inhibit-v1`
+    /// inhibitor: while it has the keyboard, the client asks for every key,
+    /// the compositor's shortcuts included.
+    pub shortcuts_inhibited: bool,
     /// What an X11 window's state and size hints say of how it wants to be
     /// kept; `None` for a Wayland window, which has no way to say it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -965,6 +969,13 @@ pub enum WaylandWindowAction {
     /// until the button is let go, as if its client had asked for the move.
     /// Nothing with no button down.
     Move,
+    /// Make the window's shortcuts inhibitor active again after
+    /// `RestoreShortcuts`. Nothing when it holds none.
+    InhibitShortcuts,
+    /// Make the window's shortcuts inhibitor inactive: the compositor's
+    /// shortcuts are its own again until `InhibitShortcuts` (Mutter's
+    /// `restore-shortcuts`). The inhibitor stays.
+    RestoreShortcuts,
     ScheduleAnimation,
     CancelAnimation,
 }
@@ -1083,6 +1094,7 @@ impl ShojiWM {
             foreign_toplevel_id: foreign_toplevel_id(window),
             tag: toplevel_tag(toplevel.wl_surface()),
             content_type: window_content_type(toplevel.wl_surface()),
+            shortcuts_inhibited: self.shortcuts_inhibited(toplevel.wl_surface()),
             x11: None,
             pid: toplevel
                 .wl_surface()
@@ -1119,6 +1131,7 @@ impl ShojiWM {
                 foreign_toplevel_id: None,
                 tag: None,
                 content_type: None,
+                shortcuts_inhibited: false,
                 x11: None,
             };
         };
@@ -1223,6 +1236,7 @@ impl ShojiWM {
             foreign_toplevel_id: foreign_toplevel_id(window),
             tag: None,
             content_type: None,
+            shortcuts_inhibited: false,
             x11: Some(X11WindowStateSnapshot {
                 above: x11.is_above(),
                 sticky: x11.is_sticky(),
@@ -1692,6 +1706,7 @@ mod tests {
             foreign_toplevel_id: None,
             tag: None,
             content_type: None,
+            shortcuts_inhibited: false,
             x11: None,
         };
         let unmapped = serde_json::to_value(&snapshot).expect("serialize unmapped");

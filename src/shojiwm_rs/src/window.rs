@@ -41,6 +41,7 @@ pub(crate) struct WindowSignals {
     pub foreign_toplevel_id: Signal<Option<String>>,
     pub tag: Signal<Option<String>>,
     pub content_type: Signal<Option<WindowContentType>>,
+    pub shortcuts_inhibited: Signal<bool>,
     pub x11: Signal<Option<X11WindowStateSnapshot>>,
     pub icon: Signal<Option<WindowIconSnapshot>>,
     pub interaction: Signal<DecorationInteractionSnapshot>,
@@ -70,6 +71,7 @@ impl WindowSignals {
             foreign_toplevel_id: scope.signal(snapshot.foreign_toplevel_id.clone()),
             tag: scope.signal(snapshot.tag.clone()),
             content_type: scope.signal(snapshot.content_type),
+            shortcuts_inhibited: scope.signal(snapshot.shortcuts_inhibited),
             x11: scope.signal(snapshot.x11),
             icon: scope.signal(snapshot.icon.clone()),
             interaction: scope.signal(snapshot.interaction.clone()),
@@ -101,6 +103,7 @@ impl WindowSignals {
             .set(snapshot.foreign_toplevel_id.clone());
         self.tag.set(snapshot.tag.clone());
         self.content_type.set(snapshot.content_type);
+        self.shortcuts_inhibited.set(snapshot.shortcuts_inhibited);
         self.x11.set(snapshot.x11);
         self.icon.set(snapshot.icon.clone());
         self.interaction.set(snapshot.interaction.clone());
@@ -175,6 +178,11 @@ window_signals! {
     /// What the client says it shows (`wp-content-type-v1`): photo, video or
     /// game; `None` when it said nothing.
     content_type: Option<WindowContentType>,
+    /// The client holds an active `keyboard-shortcuts-inhibit-v1` inhibitor
+    /// on the window's surface: it asks for every key while it has the
+    /// keyboard. The core takes every inhibitor and makes it active at once;
+    /// which binds it holds off is the config's to say.
+    shortcuts_inhibited: bool,
     /// What an X11 window's state and size hints say of how it wants to be
     /// kept (above the others, on every desktop, at one aspect ratio);
     /// `None` for a Wayland window.
@@ -297,6 +305,17 @@ impl Window {
         }
     }
 
+    /// Make the window's shortcuts inhibitor inactive (`false`) or active
+    /// again (`true`), the escape from a client that holds every key.
+    /// Nothing when it holds none.
+    pub fn set_shortcuts_inhibited(&self, on: bool) {
+        self.act(if on {
+            WaylandWindowAction::InhibitShortcuts
+        } else {
+            WaylandWindowAction::RestoreShortcuts
+        });
+    }
+
     pub fn close(&self) {
         self.act(WaylandWindowAction::Close);
     }
@@ -402,6 +421,7 @@ fn empty_snapshot() -> WaylandWindowSnapshot {
         foreign_toplevel_id: None,
         tag: None,
         content_type: None,
+        shortcuts_inhibited: false,
         x11: None,
         id: String::new(),
         title: String::new(),

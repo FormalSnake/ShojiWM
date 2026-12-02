@@ -25,6 +25,7 @@ fn snapshot(id: &str, title: &str, focused: bool) -> WaylandWindowSnapshot {
         foreign_toplevel_id: None,
         tag: None,
         content_type: None,
+        shortcuts_inhibited: false,
         x11: None,
         id: id.into(),
         title: title.into(),

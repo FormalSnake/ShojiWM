@@ -31,6 +31,10 @@ use smithay::wayland::background_effect::{Capability, ExtBackgroundEffectHandler
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, ImportNotifier};
 use smithay::wayland::fractional_scale::{with_fractional_scale, FractionalScaleHandler};
 use smithay::wayland::idle_inhibit::IdleInhibitHandler;
+use smithay::wayland::keyboard_shortcuts_inhibit::{
+    KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
+    KeyboardShortcutsInhibitorSeat,
+};
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 use smithay::wayland::input_method::{InputMethodHandler, PopupSurface};
 use smithay::wayland::shell::kde::decoration::KdeDecorationHandler;
@@ -260,6 +264,64 @@ impl IdleInhibitHandler for ShojiWM {
             self.idle_inhibited_surfaces.remove(index);
         }
         self.refresh_idle_inhibit_state();
+    }
+}
+
+impl KeyboardShortcutsInhibitHandler for ShojiWM {
+    fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut KeyboardShortcutsInhibitState {
+        &mut self.keyboard_shortcuts_inhibit_state
+    }
+
+    /// Active at once, as under KWin and niri. Which shortcuts it holds off,
+    /// and while what has the keyboard, is the config's to say.
+    fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        inhibitor.activate();
+        self.shortcuts_inhibit_changed(inhibitor.wl_surface());
+    }
+
+    fn inhibitor_destroyed(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        self.shortcuts_inhibit_changed(inhibitor.wl_surface());
+    }
+}
+
+impl ShojiWM {
+    pub(crate) fn shortcuts_inhibited(&self, surface: &WlSurface) -> bool {
+        self.seat
+            .keyboard_shortcuts_inhibitor_for_surface(surface)
+            .is_some_and(|inhibitor| inhibitor.is_active())
+    }
+
+    pub(crate) fn set_shortcuts_inhibited(&mut self, window: &smithay::desktop::Window, on: bool) {
+        let Some(surface) = window
+            .toplevel()
+            .map(|toplevel| toplevel.wl_surface().clone())
+        else {
+            return;
+        };
+        let Some(inhibitor) = self.seat.keyboard_shortcuts_inhibitor_for_surface(&surface) else {
+            return;
+        };
+        if inhibitor.is_active() == on {
+            return;
+        }
+        if on {
+            inhibitor.activate();
+        } else {
+            inhibitor.inactivate();
+        }
+        self.shortcuts_inhibit_changed(&surface);
+    }
+
+    fn shortcuts_inhibit_changed(&mut self, surface: &WlSurface) {
+        let toplevel = self
+            .space
+            .elements()
+            .filter_map(|window| window.toplevel())
+            .find(|toplevel| toplevel.wl_surface() == surface)
+            .cloned();
+        if let Some(toplevel) = toplevel {
+            xdg_shell::mark_toplevel_metadata_dirty(self, &toplevel, "shortcuts-inhibit-changed");
+        }
     }
 }
 

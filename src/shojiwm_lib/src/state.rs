@@ -319,6 +319,8 @@ pub struct ShojiWM {
     pub image_copy_capture_state: smithay::wayland::image_copy_capture::ImageCopyCaptureState,
     pub idle_notifier_state: IdleNotifierState<ShojiWM>,
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
+    pub keyboard_shortcuts_inhibit_state:
+        smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
     pub idle_inhibited_surfaces: Vec<WlSurface>,
     pub active_idle_inhibit_labels: Vec<String>,
     pub session_lock_state: SessionLockManagerState,
@@ -1844,6 +1846,10 @@ impl ShojiWM {
             );
         let idle_notifier_state = IdleNotifierState::new(&dh, event_loop.handle());
         let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&dh);
+        let keyboard_shortcuts_inhibit_state =
+            smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<Self>(
+                &dh,
+            );
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
         let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
         // Smithay's WaylandSurfaceRenderElement multiplies its alpha by the
@@ -2007,6 +2013,7 @@ impl ShojiWM {
             image_copy_capture_state,
             idle_notifier_state,
             idle_inhibit_manager_state,
+            keyboard_shortcuts_inhibit_state,
             idle_inhibited_surfaces: Vec::new(),
             active_idle_inhibit_labels: Vec::new(),
             session_lock_state,
@@ -3441,6 +3448,7 @@ impl ShojiWM {
             foreign_toplevel_id: None,
             tag: None,
             content_type: None,
+            shortcuts_inhibited: false,
             x11: None,
             id: "__warmup__".into(),
             title: "warmup".into(),

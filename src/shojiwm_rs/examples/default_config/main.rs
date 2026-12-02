@@ -1400,6 +1400,7 @@ mod tests {
             foreign_toplevel_id: None,
             tag: None,
             content_type: None,
+            shortcuts_inhibited: false,
             x11: None,
             id: id.into(),
             title: format!("window {id}"),

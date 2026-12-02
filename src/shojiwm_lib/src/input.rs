@@ -3350,6 +3350,12 @@ impl ShojiWM {
                     }
                 }
                 crate::ssd::WaylandWindowAction::Move => self.begin_window_move(&window),
+                crate::ssd::WaylandWindowAction::InhibitShortcuts => {
+                    self.set_shortcuts_inhibited(&window, true);
+                }
+                crate::ssd::WaylandWindowAction::RestoreShortcuts => {
+                    self.set_shortcuts_inhibited(&window, false);
+                }
                 crate::ssd::WaylandWindowAction::FinalizeClose => {}
                 crate::ssd::WaylandWindowAction::ScheduleAnimation
                 | crate::ssd::WaylandWindowAction::CancelAnimation => {}
