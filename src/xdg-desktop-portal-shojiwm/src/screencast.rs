@@ -404,6 +404,10 @@ impl ScreenCast {
                 tracing::info!(%session_handle, ?selection, "restored original source; skipping picker");
                 return Some(selection);
             }
+            if let Some(output) = crate::autopick::output_for(&app_id, &sources) {
+                tracing::info!(%session_handle, %app_id, output = %output.name, "the app's configured output; skipping picker");
+                return Some(Selection::Output(output));
+            }
             let prefer_windows = requested & source_types::MONITOR == 0;
             match self
                 .inner

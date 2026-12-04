@@ -1,3 +1,4 @@
+mod autopick;
 mod i18n;
 mod picker;
 mod pipewire_stream;
