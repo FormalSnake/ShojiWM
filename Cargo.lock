@@ -3307,7 +3307,7 @@ checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
 [[package]]
 name = "macros"
 version = "0.1.0"
-source = "git+https://github.com/FormalSnake/xwayland-satellite.git?rev=7d1bd290b9ba344e5d59987d3755d6aa0e792306#7d1bd290b9ba344e5d59987d3755d6aa0e792306"
+source = "git+https://github.com/FormalSnake/xwayland-satellite.git?rev=b3f73166dfef45733e495fec8d08f654ae5695fb#b3f73166dfef45733e495fec8d08f654ae5695fb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8218,7 +8218,7 @@ dependencies = [
 [[package]]
 name = "wl_drm"
 version = "0.1.0"
-source = "git+https://github.com/FormalSnake/xwayland-satellite.git?rev=7d1bd290b9ba344e5d59987d3755d6aa0e792306#7d1bd290b9ba344e5d59987d3755d6aa0e792306"
+source = "git+https://github.com/FormalSnake/xwayland-satellite.git?rev=b3f73166dfef45733e495fec8d08f654ae5695fb#b3f73166dfef45733e495fec8d08f654ae5695fb"
 dependencies = [
  "wayland-client",
  "wayland-scanner",
@@ -8386,7 +8386,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 [[package]]
 name = "xwayland-satellite"
 version = "0.8.2"
-source = "git+https://github.com/FormalSnake/xwayland-satellite.git?rev=7d1bd290b9ba344e5d59987d3755d6aa0e792306#7d1bd290b9ba344e5d59987d3755d6aa0e792306"
+source = "git+https://github.com/FormalSnake/xwayland-satellite.git?rev=b3f73166dfef45733e495fec8d08f654ae5695fb#b3f73166dfef45733e495fec8d08f654ae5695fb"
 dependencies = [
  "ab_glyph",
  "anyhow",

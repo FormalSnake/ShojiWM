@@ -16,7 +16,7 @@ smithay-drm-extras = { workspace = true }
 satellite = {
     package = "xwayland-satellite",
     git = "https://github.com/FormalSnake/xwayland-satellite.git",
-    rev = "7d1bd290b9ba344e5d59987d3755d6aa0e792306"
+    rev = "b3f73166dfef45733e495fec8d08f654ae5695fb"
 }
 wayland-protocols = { version = "0.32.12", features = ["server", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["server"] }
