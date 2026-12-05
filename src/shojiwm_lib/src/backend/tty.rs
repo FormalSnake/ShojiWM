@@ -18,7 +18,9 @@ use smithay::{
         drm::{
             DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode,
             VrrSupport,
-            compositor::{CursorMoveOutcome, FrameFlags, PrimaryPlaneElement},
+            compositor::{
+                CursorMoveOutcome, FrameError, FrameFlags, PrimaryPlaneElement, RenderFrameError,
+            },
             exporter::gbm::{GbmFramebufferExporter, NodeFilter},
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
         },
@@ -593,6 +595,54 @@ pub(super) fn error_chain_has_permission_denied(error: &(dyn std::error::Error +
         current = error.source();
     }
     false
+}
+
+/// The swapchain could not allocate a buffer to composite into. On NVIDIA this
+/// is GBM answering EINVAL once a fullscreen game holds nearly all video memory:
+/// the game leaving fullscreen or losing focus ends direct scanout, so the
+/// compositor needs its own buffers again at the moment the game is resizing
+/// its swapchain. The game frees memory shortly after, so the frame is dropped
+/// and retried instead of ending the session.
+#[derive(Debug)]
+struct SwapchainAllocationFailed(String);
+
+impl std::fmt::Display for SwapchainAllocationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SwapchainAllocationFailed {}
+
+const ALLOCATION_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+fn schedule_allocation_retry(
+    surface: &mut SurfaceData,
+    loop_handle: &LoopHandle<'_, ShojiWM>,
+    node: DrmNode,
+    crtc: crtc::Handle,
+) {
+    if surface.allocation_retry_armed {
+        return;
+    }
+    surface.allocation_retry_armed = true;
+    let armed = loop_handle.insert_source(
+        Timer::from_duration(ALLOCATION_RETRY_DELAY),
+        move |_, _, state| {
+            if let Some(surface) = state
+                .tty_backends
+                .get_mut(&node)
+                .and_then(|backend| backend.surfaces.get_mut(&crtc))
+            {
+                surface.allocation_retry_armed = false;
+            }
+            state.schedule_redraw();
+            TimeoutAction::Drop
+        },
+    );
+    if armed.is_err() {
+        surface.allocation_retry_armed = false;
+    }
 }
 
 /// Whether a render/commit error chain bottoms out in a failed DRM atomic
@@ -1400,6 +1450,8 @@ struct SurfaceData {
     /// held only while a GPU without implicit sync is present; see
     /// `collect_client_buffers_for_hold`.
     held_client_buffers: Vec<smithay::backend::renderer::utils::Buffer>,
+    /// A redraw is waiting out a failed swapchain allocation.
+    allocation_retry_armed: bool,
     frame_callback_timer_armed: bool,
     frame_callback_timer_generation: u64,
     commit_timing_timer_armed: bool,
@@ -1793,6 +1845,7 @@ impl SurfaceData {
             skipped_while_pending_count: 0,
             last_decoration_refresh_at: None,
             held_client_buffers: Vec::new(),
+            allocation_retry_armed: false,
             frame_callback_timer_armed: false,
             frame_callback_timer_generation: 0,
             commit_timing_timer_armed: false,
@@ -4382,7 +4435,6 @@ fn submit_deferred_frame(
             // may still be reading a buffer released now.
             surface.held_client_buffers.clear();
             let output_name = surface.output.name();
-            use smithay::backend::drm::compositor::FrameError;
             if !matches!(err, FrameError::EmptyFrame) {
                 warn!(
                     output = %output_name,
@@ -6935,12 +6987,30 @@ fn render_surface(
                                 }
                             },
                         )
-                        .map_err(Into::into)
+                        .map_err(|err| -> Box<dyn std::error::Error> {
+                            if matches!(
+                                err,
+                                RenderFrameError::PrepareFrame(FrameError::Allocator(_))
+                            ) {
+                                Box::new(SwapchainAllocationFailed(err.to_string()))
+                            } else {
+                                err.into()
+                            }
+                        })
                     }
                 }
             };
         let result = match render_frame_result {
             Ok(result) => result,
+            Err(err) if err.is::<SwapchainAllocationFailed>() => {
+                warn!(
+                    output = %output.name(),
+                    ?err,
+                    "tty swapchain allocation failed; dropping the frame and retrying",
+                );
+                schedule_allocation_retry(surface, loop_handle, node, crtc);
+                return Ok(RenderSurfaceOutcome::Skipped);
+            }
             Err(err) => {
                 if error_chain_has_drm_test_failed(err.as_ref())
                     || error_chain_has_rejected_commit(err.as_ref())
