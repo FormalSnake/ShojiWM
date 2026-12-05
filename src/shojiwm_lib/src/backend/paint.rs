@@ -140,7 +140,7 @@ fn program_for(
                 key.push(':');
                 key.push_str(&value.shape_key());
             }
-            if cached_shader_is_outdated(&key, &module.path)
+            if cached_shader_is_outdated(renderer, &key, &module.path)
                 && let Some(cache) = renderer
                     .egl_context()
                     .user_data()

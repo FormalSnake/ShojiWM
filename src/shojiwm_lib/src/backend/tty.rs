@@ -13793,6 +13793,7 @@ pub(crate) fn forget_output(state: &mut ShojiWM, output: &Output) {
     // deleting the Rust-side entry here would otherwise leave the new Output at scale 1.
     state.hdr_pipelines.remove(&output_name);
     state.hdr_cursor_caches.remove(&output_name);
+    state.cursor_transform_caches.remove(&output_name);
     state.runtime_animation_outputs.remove(&output_name);
     state.damage_blink_visible.remove(&output_name);
     state.damage_blink_pending.remove(&output_name);
@@ -14031,6 +14032,7 @@ pub fn device_removed(state: &mut ShojiWM, node: DrmNode) {
         .retain(|pending| pending.node != node);
     if let Some(backend) = state.tty_backends.remove(&node) {
         state.loop_handle.remove(backend.drm_events);
+        crate::backend::shader_effect::forget_renderer_gl_names(&backend.renderer);
     }
     state.notify_runtime_outputs_changed();
     info!(?node, "removed tty drm device");

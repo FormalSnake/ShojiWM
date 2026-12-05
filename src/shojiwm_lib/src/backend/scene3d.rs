@@ -165,6 +165,15 @@ impl Scene3dTarget {
         inputs: &[Option<(GlesTexture, u64)>],
         size: Size<i32, Physical>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.matches(renderer) {
+            if let (Some(context), Some(framebuffers)) =
+                (self.context.take(), self.framebuffers.take())
+            {
+                RETIRED.lock().unwrap().push((context, framebuffers));
+            }
+            self.texture = None;
+            self.signature = None;
+        }
         let signature = scene_signature(spec, inputs, size);
         if self.signature == Some(signature) && self.texture.is_some() {
             return Ok(());

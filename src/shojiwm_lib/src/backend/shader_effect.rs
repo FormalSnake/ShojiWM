@@ -264,8 +264,12 @@ thread_local! {
     /// part of the dominant `libnvidia-eglcore` busy-wait. A single
     /// reusable scratch FBO with `glFramebufferTexture2D` re-attachment
     /// avoids the churn entirely.
-    static BLUR_SCRATCH_FBO: Cell<u32> = const { Cell::new(0) };
-    static GPU_TIMING_STATE: RefCell<GpuTimingState> = RefCell::new(GpuTimingState::default());
+    ///
+    /// GL contexts on different GPUs share no names, so there is one FBO and one timing query
+    /// pool per context, keyed by the EGL context current at the call.
+    static BLUR_SCRATCH_FBO: RefCell<HashMap<usize, u32>> = RefCell::new(HashMap::new());
+    static GPU_TIMING_STATE: RefCell<HashMap<usize, GpuTimingState>> =
+        RefCell::new(HashMap::new());
     static SHARED_EFFECT_PIPELINE_CACHES: RefCell<SharedEffectPipelineCaches> =
         RefCell::new(SharedEffectPipelineCaches::default());
 }
@@ -752,7 +756,7 @@ pub(crate) fn begin_gpu_timing_frame_span(
     }
 
     frame
-        .with_context(|gl| GPU_TIMING_STATE.with(|state| state.borrow_mut().begin(gl, label, size)))
+        .with_context(|gl| with_gpu_timing_state(|state| state.begin(gl, label, size)))
         .ok()
         .flatten()
         .map(GpuTimingFrameSpan)
@@ -766,7 +770,7 @@ pub(crate) fn end_gpu_timing_frame_span(
         return;
     };
     let _ = frame.with_context(|gl| {
-        GPU_TIMING_STATE.with(|state| state.borrow_mut().end(gl, pending));
+        with_gpu_timing_state(|state| state.end(gl, pending));
     });
 }
 
@@ -780,10 +784,10 @@ pub(crate) fn with_gpu_timing_gl_span<R>(
         return func();
     }
 
-    let pending = GPU_TIMING_STATE.with(|state| state.borrow_mut().begin(gl, label, size));
+    let pending = with_gpu_timing_state(|state| state.begin(gl, label, size));
     let result = func();
     if let Some(pending) = pending {
-        GPU_TIMING_STATE.with(|state| state.borrow_mut().end(gl, pending));
+        with_gpu_timing_state(|state| state.end(gl, pending));
     }
     result
 }
@@ -808,13 +812,13 @@ pub(crate) fn with_gpu_timing_renderer_span<R>(
     }
 
     let pending = renderer
-        .with_context(|gl| GPU_TIMING_STATE.with(|state| state.borrow_mut().begin(gl, label, size)))
+        .with_context(|gl| with_gpu_timing_state(|state| state.begin(gl, label, size)))
         .ok()
         .flatten();
     let result = func(renderer);
     if let Some(pending) = pending {
         let _ = renderer.with_context(|gl| {
-            GPU_TIMING_STATE.with(|state| state.borrow_mut().end(gl, pending));
+            with_gpu_timing_state(|state| state.end(gl, pending));
         });
     }
     result
@@ -1015,14 +1019,31 @@ fn framebuffer_backdrop_element(
 /// thread.
 #[inline]
 pub(crate) unsafe fn ensure_blur_scratch_fbo(gl: &smithay::backend::renderer::gles::ffi::Gles2) -> u32 {
-    BLUR_SCRATCH_FBO.with(|cell| {
-        let mut fbo = cell.get();
-        if fbo == 0 {
+    let context = current_egl_context();
+    BLUR_SCRATCH_FBO.with(|fbos| {
+        *fbos.borrow_mut().entry(context).or_insert_with(|| {
+            let mut fbo = 0;
             unsafe { gl.GenFramebuffers(1, &mut fbo as *mut _) };
-            cell.set(fbo);
-        }
-        fbo
+            fbo
+        })
     })
+}
+
+fn current_egl_context() -> usize {
+    unsafe { smithay::backend::egl::ffi::egl::GetCurrentContext() as usize }
+}
+
+/// Drops the per-context GL names of a renderer that is going away, before a new context can
+/// be created at the same address. Their objects go with the context.
+pub(crate) fn forget_renderer_gl_names(renderer: &GlesRenderer) {
+    let context = renderer.egl_context().get_context_handle() as usize;
+    BLUR_SCRATCH_FBO.with(|fbos| fbos.borrow_mut().remove(&context));
+    GPU_TIMING_STATE.with(|states| states.borrow_mut().remove(&context));
+}
+
+fn with_gpu_timing_state<R>(func: impl FnOnce(&mut GpuTimingState) -> R) -> R {
+    let context = current_egl_context();
+    GPU_TIMING_STATE.with(|states| func(states.borrow_mut().entry(context).or_default()))
 }
 
 #[derive(Debug, Default)]
@@ -1052,21 +1073,30 @@ struct EffectPipelineCache {
     target_format: Option<Fourcc>,
 }
 
+/// One pipeline per GL context: a window on outputs of two GPUs runs its effect on both.
 #[derive(Debug, Default)]
 pub(crate) struct EffectInstancePipelineCache {
-    renderer_context_id: Option<ContextId<GlesTexture>>,
-    pipeline: EffectPipelineCache,
+    pipelines: Vec<(ContextId<GlesTexture>, EffectPipelineCache)>,
 }
 
 impl EffectInstancePipelineCache {
     fn begin_frame(&mut self, renderer: &GlesRenderer) -> &mut EffectPipelineCache {
         let renderer_context_id = renderer.context_id();
-        if self.renderer_context_id.as_ref() != Some(&renderer_context_id) {
-            self.renderer_context_id = Some(renderer_context_id);
-            self.pipeline = EffectPipelineCache::default();
-        }
-        self.pipeline.begin_frame();
-        &mut self.pipeline
+        let index = match self
+            .pipelines
+            .iter()
+            .position(|(context, _)| *context == renderer_context_id)
+        {
+            Some(index) => index,
+            None => {
+                self.pipelines
+                    .push((renderer_context_id, EffectPipelineCache::default()));
+                self.pipelines.len() - 1
+            }
+        };
+        let pipeline = &mut self.pipelines[index].1;
+        pipeline.begin_frame();
+        pipeline
     }
 }
 
@@ -2820,7 +2850,9 @@ pub fn take_effect_error_update() -> Option<Option<String>> {
             .map(|(_, failure)| failure.message.clone())
             .collect::<Vec<_>>()
     });
-    // The same file can fail under several cache keys (one per uniform/texture layout).
+    // The same file can fail under several cache keys (one per uniform/texture layout, and one
+    // per GPU).
+    messages.sort();
     messages.dedup();
     let mut pipeline_errors = REPORTED_EFFECT_ERRORS
         .with(|reported| reported.borrow().iter().cloned().collect::<Vec<_>>());
@@ -2866,7 +2898,20 @@ fn shader_file_stamp(path: &str) -> ShaderFileStamp {
 /// True when the program cached under `cache_key` should be dropped and the shader built again:
 /// it is a stand-in and the shader file has changed since it failed, or it was built from a
 /// shader file that has changed since (checked once per config reload).
-pub(crate) fn cached_shader_is_outdated(cache_key: &str, path: &str) -> bool {
+pub(crate) fn cached_shader_is_outdated(renderer: &GlesRenderer, cache_key: &str, path: &str) -> bool {
+    shader_record_is_outdated(&shader_record_key(renderer, cache_key), path)
+}
+
+/// The programs are cached per GL context, so their build records are too: a reload checked
+/// by one GPU's renderer must still rebuild the other's.
+fn shader_record_key(renderer: &GlesRenderer, cache_key: &str) -> String {
+    format!(
+        "{:x}#{cache_key}",
+        renderer.egl_context().get_context_handle() as usize
+    )
+}
+
+fn shader_record_is_outdated(cache_key: &str, path: &str) -> bool {
     let unverified = BUILT_SHADERS.with(|built| {
         built
             .borrow()
@@ -2974,6 +3019,8 @@ pub(crate) fn compile_shader_or_fallback<P>(
     wrap: impl Fn(&str) -> String,
     mut compile: impl FnMut(&mut GlesRenderer, &str) -> Result<P, ShaderEffectError>,
 ) -> Result<P, ShaderEffectError> {
+    let record_key = shader_record_key(renderer, cache_key);
+    let cache_key = record_key.as_str();
     let stamp = shader_file_stamp(path);
     let failure = match fs::read_to_string(path) {
         Ok(source) => match compile(renderer, &source) {
@@ -3047,7 +3094,7 @@ fn compile_shader_program(
         cache_key.push(':');
         cache_key.push_str(&kind);
     }
-    if cached_shader_is_outdated(&cache_key, &shader_module.shader.path) {
+    if cached_shader_is_outdated(renderer, &cache_key, &shader_module.shader.path) {
         renderer
             .egl_context()
             .user_data()
@@ -3539,7 +3586,7 @@ fn multi_texture_stage_program(
         cache_key.push(':');
         cache_key.push_str(&kind);
     }
-    if cached_shader_is_outdated(&cache_key, &stage.shader.path) {
+    if cached_shader_is_outdated(renderer, &cache_key, &stage.shader.path) {
         renderer
             .egl_context()
             .user_data()
@@ -3679,7 +3726,7 @@ fn compile_texture_program(
             cache_key.push_str(&kind);
         }
     }
-    if cached_shader_is_outdated(&cache_key, path) {
+    if cached_shader_is_outdated(renderer, &cache_key, path) {
         renderer
             .egl_context()
             .user_data()
@@ -7057,7 +7104,7 @@ mod effect_error_tests {
         // Had the config still used it, the next request must rebuild instead of serving the
         // cached stand-in silently: an unconfirmed entry counts as outdated even though the
         // (still missing) file has the same stamp.
-        assert!(cached_shader_is_outdated(
+        assert!(shader_record_is_outdated(
             "stage:/cfg/missing.frag",
             "/cfg/missing.frag"
         ));
@@ -7069,7 +7116,7 @@ mod effect_error_tests {
             "shader /cfg/missing.frag could not be read",
         );
         STAND_IN_SHADER_USED.with(|used| used.set(false));
-        assert!(!cached_shader_is_outdated(
+        assert!(!shader_record_is_outdated(
             "stage:/cfg/missing.frag",
             "/cfg/missing.frag"
         ));
@@ -7103,7 +7150,7 @@ mod effect_error_tests {
 
         // Unchanged file across a reload: keep the cached program.
         reset_effect_error_reports();
-        assert!(!cached_shader_is_outdated(&key, path_str));
+        assert!(!shader_record_is_outdated(&key, path_str));
 
         // Edited file (the length changes, so the stamp does even within one mtime tick).
         std::fs::write(
@@ -7112,9 +7159,9 @@ mod effect_error_tests {
         )
         .unwrap();
         // Not rechecked until a reload.
-        assert!(!cached_shader_is_outdated(&key, path_str));
+        assert!(!shader_record_is_outdated(&key, path_str));
         reset_effect_error_reports();
-        assert!(cached_shader_is_outdated(&key, path_str));
+        assert!(shader_record_is_outdated(&key, path_str));
         assert!(BUILT_SHADERS.with(|built| !built.borrow().contains_key(&key)));
 
         let _ = std::fs::remove_dir_all(&dir);
