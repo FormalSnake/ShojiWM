@@ -1157,6 +1157,13 @@ impl crate::protocols::screencopy::ScreencopyHandler for ShojiWM {
         self.output_capturable(&output.name())
     }
 
+    fn screencopy_output_dmabuf(&self, output: &Output) -> bool {
+        self.tty_render_node.is_none_or(|render_node| {
+            crate::backend::tty::output_compositing_node(self, &output.name())
+                .is_none_or(|node| node == render_node)
+        })
+    }
+
     fn screencopy_state(&mut self) -> &mut crate::protocols::screencopy::ScreencopyManagerState {
         &mut self.screencopy_state
     }

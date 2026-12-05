@@ -5528,6 +5528,17 @@ fn compositing_node(state: &ShojiWM, node: DrmNode, crtc: crtc::Handle) -> DrmNo
         .unwrap_or(node)
 }
 
+/// The GPU compositing the output named `output_name`.
+pub(crate) fn output_compositing_node(state: &ShojiWM, output_name: &str) -> Option<DrmNode> {
+    state.tty_backends.iter().find_map(|(node, backend)| {
+        backend
+            .surfaces
+            .iter()
+            .find(|(_, surface)| surface.output.name() == output_name)
+            .map(|(crtc, _)| compositing_node(state, *node, *crtc))
+    })
+}
+
 fn render_surface(
     state: &mut ShojiWM,
     loop_handle: &LoopHandle<'_, ShojiWM>,
@@ -6466,6 +6477,7 @@ fn render_surface(
                 image_copy_capture_pending,
                 space,
                 &mut *renderer,
+                Some(&output),
                 &cursor_pointer_elements,
                 presented,
             );
@@ -6473,6 +6485,7 @@ fn render_surface(
                 hyprland_toplevel_export_state,
                 space,
                 &mut *renderer,
+                Some(&output),
                 &cursor_pointer_elements,
                 presented,
             );
@@ -12819,16 +12832,7 @@ pub(crate) fn capture_live_snapshot_for_close(
     let output_name = output.name();
     let scale = Scale::from(output.current_scale().fractional_scale());
     // Taken by the renderer that composites the output, the one that draws the close there.
-    let backend_node = state
-        .tty_backends
-        .iter()
-        .find_map(|(node, backend)| {
-            backend
-                .surfaces
-                .iter()
-                .find(|(_, surface)| surface.output.name() == output_name)
-                .map(|(crtc, _)| compositing_node(state, *node, *crtc))
-        })
+    let backend_node = output_compositing_node(state, &output_name)
         .or(state.tty_render_node)
         .filter(|node| state.tty_backends.contains_key(node))
         .or_else(|| state.tty_backends.keys().next().copied());

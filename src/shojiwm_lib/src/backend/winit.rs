@@ -1561,6 +1561,7 @@ pub fn init_winit(
                             &mut state.hyprland_toplevel_export_state,
                             &state.space,
                             backend.renderer(),
+                            None,
                             &[],
                             state.start_time.elapsed(),
                         );
@@ -1573,6 +1574,7 @@ pub fn init_winit(
                             &mut state.image_copy_capture_pending,
                             &state.space,
                             renderer,
+                            None,
                             &[],
                             presented,
                         );
