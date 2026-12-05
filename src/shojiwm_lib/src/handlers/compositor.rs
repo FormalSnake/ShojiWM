@@ -201,12 +201,7 @@ fn capture_close_snapshot_before_destroy(state: &mut ShojiWM, surface: &WlSurfac
     else {
         return;
     };
-    if let Err(error) = crate::backend::capture_live_snapshot_for_close(state, &window) {
-        warn!(
-            ?error,
-            "failed to capture destroyed toplevel for its closing animation"
-        );
-    }
+    crate::backend::capture_snapshot_in_destructor(state, &window);
 }
 
 /// The destination `supply_viewport_destination` invented for a surface, kept so the next
@@ -946,7 +941,9 @@ impl CompositorHandler for ShojiWM {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         capture_close_snapshot_before_destroy(self, surface);
-        self.refresh_idle_inhibit_state();
+        // Ending an inhibition notifies the config; see `update_keyboard_focus_after_destroy`.
+        self.loop_handle
+            .insert_idle(|state| state.refresh_idle_inhibit_state());
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {

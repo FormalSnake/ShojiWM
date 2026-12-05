@@ -126,7 +126,7 @@ impl WlrLayerShellHandler for ShojiWM {
             let mut map = layer_map_for_output(&output);
             map.unmap_layer(&layer);
             drop(map);
-            self.update_keyboard_focus_after_destroy(layer.wl_surface());
+            self.update_keyboard_focus_after_destroy();
             self.schedule_redraw();
         } else if let Some(index) = self
             .pending_layer_surfaces
@@ -202,9 +202,11 @@ pub fn handle_commit(state: &mut ShojiWM, surface: &WlSurface, damage: LayerComm
     {
         let pending = state.pending_layer_surfaces.swap_remove(index);
         let output = pending.output;
-        {
-            let mut map = layer_map_for_output(&output);
-            map.map_layer(&pending.layer).unwrap();
+        let mapped = layer_map_for_output(&output).map_layer(&pending.layer);
+        if let Err(err) = mapped {
+            tracing::warn!(?err, output = %output.name(), "could not map a layer surface");
+            pending.layer.layer_surface().send_close();
+            return;
         }
         output
     } else {

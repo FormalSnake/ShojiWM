@@ -86,7 +86,9 @@ struct Scene3dProgramCache(Mutex<Option<Scene3dProgram>>);
 static RETIRED: Mutex<Vec<(ContextId<GlesTexture>, Framebuffers)>> = Mutex::new(Vec::new());
 
 fn take_retired(context: &ContextId<GlesTexture>) -> Vec<(ContextId<GlesTexture>, Framebuffers)> {
-    let mut retired = RETIRED.lock().unwrap();
+    let mut retired = RETIRED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (current, other): (Vec<_>, Vec<_>) =
         retired.drain(..).partition(|(owner, _)| owner == context);
     *retired = other;
@@ -150,7 +152,10 @@ impl Drop for Scene3dTarget {
         if let (Some(context), Some(framebuffers)) =
             (self.context.clone(), self.framebuffers.take())
         {
-            RETIRED.lock().unwrap().push((context, framebuffers));
+            RETIRED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((context, framebuffers));
         }
     }
 }
@@ -235,7 +240,7 @@ impl Scene3dTarget {
         self.signature = Some(signature);
         self.damage
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .add([Rectangle::from_size((size.w, size.h).into())]);
         Ok(())
     }
@@ -320,7 +325,12 @@ fn scene_program(renderer: &mut GlesRenderer) -> Result<Scene3dProgram, GlesErro
         .user_data()
         .get::<Scene3dProgramCache>()
         .expect("scene program cache is initialized");
-    if let Some(program) = cache.0.lock().unwrap().clone() {
+    if let Some(program) = cache
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
         return Ok(program);
     }
     let program = renderer.with_context(|gl| unsafe {
@@ -345,7 +355,7 @@ fn scene_program(renderer: &mut GlesRenderer) -> Result<Scene3dProgram, GlesErro
         .expect("scene program cache is initialized")
         .0
         .lock()
-        .unwrap() = Some(program.clone());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(program.clone());
     Ok(program)
 }
 

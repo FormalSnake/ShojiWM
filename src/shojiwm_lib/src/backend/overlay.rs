@@ -68,7 +68,11 @@ fn controls() -> &'static Mutex<BTreeMap<u32, Arc<Control>>> {
 
 pub(crate) fn wake() {
     DIRTY.store(true, Ordering::Release);
-    for control in controls().lock().unwrap().values() {
+    for control in controls()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+    {
         control.host.notify();
     }
 }
@@ -143,7 +147,9 @@ pub fn create(
         "below-layers" => Placement::BelowLayers,
         _ => return Err(io::Error::other("Unknown output overlay placement")),
     };
-    let mut registry = controls().lock().unwrap();
+    let mut registry = controls()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if registry.len() >= 64 {
         return Err(io::Error::other("Too many output overlay requests"));
     }
@@ -180,7 +186,7 @@ pub fn create(
 pub fn get(owner: &Arc<AtomicBool>, id: u32) -> io::Result<Arc<Control>> {
     controls()
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&id)
         .filter(|control| Arc::ptr_eq(owner, &control.owner))
         .cloned()
@@ -189,7 +195,10 @@ pub fn get(owner: &Arc<AtomicBool>, id: u32) -> io::Result<Arc<Control>> {
 
 impl Control {
     fn close(&self, reason: &str) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed.is_none() {
             state.closed = Some(reason.to_owned());
             self.changed.notify_waiters();
@@ -203,7 +212,10 @@ impl Control {
         if !self.owner.load(Ordering::Acquire) {
             self.close("Runtime stopped");
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed.is_none()
             && state
                 .deadline
@@ -218,7 +230,10 @@ impl Control {
     }
 
     fn mark_ready(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.ready = true;
         if self.persistent {
             state.deadline = None;
@@ -230,13 +245,20 @@ impl Control {
 
     /// The first frame with the overlay has been rendered (what `wait(false)` awaits).
     pub fn is_ready(&self) -> bool {
-        self.state.lock().unwrap().ready
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ready
     }
 
     /// Disposed, replaced, timed out or its runtime stopped (what `wait(true)` awaits).
     pub fn is_closed(&self) -> bool {
         self.alive();
-        self.state.lock().unwrap().closed.is_some()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
+            .is_some()
     }
 
     pub fn update(&self, effect: CompiledEffect) -> io::Result<()> {
@@ -246,7 +268,10 @@ impl Control {
                 "Create a new overlay to change snapshot inputs",
             ));
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed.is_some() {
             return Ok(());
         }
@@ -271,7 +296,10 @@ impl Control {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let deadline = {
-                let state = self.state.lock().unwrap();
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(reason) = &state.closed {
                     return if closed {
                         Ok(())
@@ -302,13 +330,17 @@ impl Control {
 pub(crate) fn has_output(name: &str) -> bool {
     controls()
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
         .any(|control| control.output == name && control.alive())
 }
 
 pub(crate) fn close_all(reason: &str) {
-    for control in controls().lock().unwrap().values() {
+    for control in controls()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+    {
         control.close(reason);
     }
     wake();
@@ -316,7 +348,11 @@ pub(crate) fn close_all(reason: &str) {
 
 pub fn close_owner(owner: &Arc<AtomicBool>) {
     owner.store(false, Ordering::Release);
-    for control in controls().lock().unwrap().values() {
+    for control in controls()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+    {
         if Arc::ptr_eq(owner, &control.owner) {
             control.close("Runtime stopped");
         }
@@ -325,16 +361,25 @@ pub fn close_owner(owner: &Arc<AtomicBool>) {
 }
 
 pub(crate) fn any() -> bool {
-    !controls().lock().unwrap().is_empty()
+    !controls()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty()
 }
 
 pub(crate) fn deadline_interval_ms() -> u64 {
     let now = Instant::now();
     controls()
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
-        .filter_map(|control| control.state.lock().unwrap().deadline)
+        .filter_map(|control| {
+            control
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .deadline
+        })
         .map(|deadline| deadline.saturating_duration_since(now).as_millis() as u64)
         .min()
         .unwrap_or(250)
@@ -395,7 +440,9 @@ impl OutputOverlays {
 
     /// Runs independently of the JS scheduler, including idle desktop deadlines.
     pub(crate) fn tick(&mut self, outputs: &[Output], locked: bool) -> bool {
-        let mut registry = controls().lock().unwrap();
+        let mut registry = controls()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for control in registry.values() {
             if locked && !(control.unlock && super::lock_scene::is_locked()) {
                 control.close("Session unavailable");
@@ -417,7 +464,10 @@ impl OutputOverlays {
         });
         registry.retain(|_, control| control.alive());
         let redraw = registry.values().any(|control| {
-            let state = control.state.lock().unwrap();
+            let state = control
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             !state.ready || continuous(&state.effect.invalidate)
         });
         DIRTY.swap(false, Ordering::AcqRel) || redraw
@@ -435,7 +485,7 @@ impl OutputOverlays {
     ) {
         let pending: Vec<_> = controls()
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .filter(|c| {
                 c.output == output.name()
@@ -549,7 +599,11 @@ impl Instance {
         behind: &[E],
     ) -> Result<TextureRenderElement<GlesTexture>, String> {
         let (effect, revision) = {
-            let state = self.control.state.lock().unwrap();
+            let state = self
+                .control
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (state.effect.clone(), state.revision)
         };
         let live = effect.uses_backdrop_input();

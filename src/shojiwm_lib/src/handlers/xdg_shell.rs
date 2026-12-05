@@ -210,85 +210,42 @@ impl XdgShellHandler for ShojiWM {
             return;
         };
 
-        let decoration = self.window_decorations.get(&window).cloned();
-        // The runtime knows a window by its stable id from its FIRST evaluation, which happens
-        // on the buffer-less initial commit, before any decoration entry exists. So the id
-        // comes from the window itself: a client that exits between that commit and its first
-        // buffer has no decoration entry and still has to be reported.
-        let window_id = self.snapshot_window(&window).id;
-        // Whether the close became a closing animation. If it did, the runtime's own
-        // finalize handshake reports the close; if it did not, nobody else will.
-        let mut promoted = false;
-        if let Some(decoration) = decoration.as_ref() {
-            if let Err(error) = crate::backend::capture_live_snapshot_for_close(self, &window) {
-                warn!(
-                    window_id,
-                    title = decoration.snapshot.title,
-                    app_id = decoration.snapshot.app_id,
-                    ?error,
-                    "failed to capture destroyed xdg toplevel before closing animation"
-                );
-            }
-            let now_ms = std::time::Duration::from(self.clock.now()).as_millis() as u64;
-            match self.promote_window_to_closing_snapshot(&window_id, decoration, now_ms) {
-                Ok(did) => promoted = did,
-                Err(error) => warn!(
-                    window_id,
-                    title = decoration.snapshot.title,
-                    app_id = decoration.snapshot.app_id,
-                    ?error,
-                    "failed to promote destroyed xdg toplevel to closing snapshot"
-                ),
-            }
-            self.prune_unpromoted_window_snapshot(&window_id);
+        // The window's last picture is taken while its buffers still exist. The close
+        // itself runs config callbacks and sends events, and this can run inside
+        // libwayland's destruction of the client, so the rest waits for the dispatch to end.
+        if self.window_decorations.contains_key(&window) {
+            crate::backend::capture_snapshot_in_destructor(self, &window);
         }
-
-        self.remove_foreign_toplevel(&window);
-        self.prune_window_state(&window);
-        self.space.unmap_elem(&window);
-        // Pruned above, so the decoration sweep will never see this window go; a window that
-        // got no closing animation (destroyed before its first paint, or nothing to capture)
-        // has to be reported to the config from here or it lives on there as a focused ghost.
-        // Harmless for a window the runtime never saw: it ignores an id it has no entry for.
-        if !promoted
-            && let Err(error) = self.close_window_in_runtime(
-                &window_id,
-                decoration
-                    .as_ref()
-                    .map(|decoration| decoration.layout.root.rect),
-            )
-        {
-            warn!(
-                window_id,
-                ?error,
-                "failed to report destroyed xdg toplevel to the runtime"
-            );
-        }
-        // Elect a successor now that the window is out of the space. Nothing
-        // else on the close path touches keyboard focus, so the dead target
-        // used to survive until some unrelated event ran
-        // `update_keyboard_focus` — and no replacement was ever chosen.
-        self.update_keyboard_focus_after_destroy(wl_surface);
-        self.remove_window_decoration_negotiation(wl_surface);
-        self.request_tty_maintenance("xdg-toplevel-destroyed");
-        self.schedule_redraw();
+        let wl_surface = wl_surface.clone();
+        self.loop_handle.insert_idle(move |state| {
+            state.close_destroyed_toplevel(window, &wl_surface);
+        });
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
 
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
+            let Some(pointer) = seat.get_pointer() else {
+                return;
+            };
 
-            let window = self
+            // A window that is not mapped (yet, or any more) has nothing to grab.
+            let Some(window) = self
                 .space
                 .elements()
                 .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
-                .unwrap()
-                .clone();
-            let initial_window_location = self.space.element_location(&window).unwrap();
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
 
             let initial_window_rect =
                 Rectangle::new(initial_window_location, window.geometry().size);
@@ -313,20 +270,29 @@ impl XdgShellHandler for ShojiWM {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
 
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
+            let Some(pointer) = seat.get_pointer() else {
+                return;
+            };
 
-            let window = self
+            // A window that is not mapped (yet, or any more) has nothing to grab.
+            let Some(window) = self
                 .space
                 .elements()
                 .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
-                .unwrap()
-                .clone();
-            let initial_window_location = self.space.element_location(&window).unwrap();
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
             let initial_window_size = window.geometry().size;
 
             surface.with_pending_state(|state| {
@@ -619,6 +585,65 @@ impl XdgShellHandler for ShojiWM {
         if let Some(pointer) = pointer.as_ref() {
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         }
+    }
+}
+
+impl ShojiWM {
+    /// The part of `toplevel_destroyed` that runs once the dispatch is over.
+    fn close_destroyed_toplevel(&mut self, window: Window, wl_surface: &WlSurface) {
+        let decoration = self.window_decorations.get(&window).cloned();
+        // The runtime knows a window by its stable id from its FIRST evaluation, which happens
+        // on the buffer-less initial commit, before any decoration entry exists. So the id
+        // comes from the window itself: a client that exits between that commit and its first
+        // buffer has no decoration entry and still has to be reported.
+        let window_id = self.snapshot_window(&window).id;
+        // Whether the close became a closing animation. If it did, the runtime's own
+        // finalize handshake reports the close; if it did not, nobody else will.
+        let mut promoted = false;
+        if let Some(decoration) = decoration.as_ref() {
+            let now_ms = std::time::Duration::from(self.clock.now()).as_millis() as u64;
+            match self.promote_window_to_closing_snapshot(&window_id, decoration, now_ms) {
+                Ok(did) => promoted = did,
+                Err(error) => warn!(
+                    window_id,
+                    title = decoration.snapshot.title,
+                    app_id = decoration.snapshot.app_id,
+                    ?error,
+                    "failed to promote destroyed xdg toplevel to closing snapshot"
+                ),
+            }
+            self.prune_unpromoted_window_snapshot(&window_id);
+        }
+
+        self.remove_foreign_toplevel(&window);
+        self.prune_window_state(&window);
+        self.space.unmap_elem(&window);
+        // Pruned above, so the decoration sweep will never see this window go; a window that
+        // got no closing animation (destroyed before its first paint, or nothing to capture)
+        // has to be reported to the config from here or it lives on there as a focused ghost.
+        // Harmless for a window the runtime never saw: it ignores an id it has no entry for.
+        if !promoted
+            && let Err(error) = self.close_window_in_runtime(
+                &window_id,
+                decoration
+                    .as_ref()
+                    .map(|decoration| decoration.layout.root.rect),
+            )
+        {
+            warn!(
+                window_id,
+                ?error,
+                "failed to report destroyed xdg toplevel to the runtime"
+            );
+        }
+        // Elect a successor now that the window is out of the space. Nothing
+        // else on the close path touches keyboard focus, so the dead target
+        // used to survive until some unrelated event ran
+        // `update_keyboard_focus`, and no replacement was ever chosen.
+        self.update_keyboard_focus_after_destroy();
+        self.remove_window_decoration_negotiation(wl_surface);
+        self.request_tty_maintenance("xdg-toplevel-destroyed");
+        self.schedule_redraw();
     }
 }
 

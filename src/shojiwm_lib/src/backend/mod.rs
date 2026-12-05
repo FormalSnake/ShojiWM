@@ -19,6 +19,7 @@ pub mod lock_scene;
 pub mod motion_blur;
 pub mod overlay;
 pub mod paint;
+pub mod render_failure;
 pub mod scene3d;
 pub mod screencopy_render;
 pub mod shader_effect;
@@ -88,6 +89,28 @@ pub(crate) fn capture_live_snapshot_for_close(
         winit::capture_live_snapshot_for_close(state, window)
     } else {
         tty::capture_live_snapshot_for_close(state, window)
+    }
+}
+
+/// `capture_live_snapshot_for_close` for a `destroyed` hook, which can run inside
+/// libwayland's destruction of the client, where a panic cannot unwind: a failed capture
+/// costs the close its animation, never the session.
+pub(crate) fn capture_snapshot_in_destructor(
+    state: &mut ShojiWM,
+    window: &smithay::desktop::Window,
+) {
+    let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        capture_live_snapshot_for_close(state, window)
+    }));
+    match captured {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            warn!(
+                ?error,
+                "failed to capture a destroyed window for its closing animation"
+            );
+        }
+        Err(_) => error!("capturing a destroyed window for its closing animation panicked"),
     }
 }
 
@@ -407,6 +430,7 @@ pub fn run_tty_udev(
 
     let maintenance_debug = tty_maintenance_debug_enabled();
     let mut last_idle_maintenance_at = Instant::now();
+    let mut dispatch_failures = render_failure::FailureRun::default();
     while state.is_running {
         // Block until a real event arrives, matching niri's `event_loop.run(None, ...)`.
         // Using `Some(Duration::ZERO)` when `needs_redraw` is set spun the loop because
@@ -415,12 +439,22 @@ pub fn run_tty_udev(
         // and with an unconditional `flush_clients()` the spin became a 10k-iter/sec CPU
         // spike under Firefox. The redraw state machine + VBlank/frame-callback throttling
         // naturally rate-limit real work, so we don't need a non-blocking poll here.
-        if let Err(error) = event_loop.dispatch(None, &mut state) {
-            error!(
-                error = ?error,
-                "tty event loop dispatch failed; shutting down"
-            );
-            break;
+        // A failed dispatch has usually lost one source's events and the next one works; only
+        // a loop that keeps failing has nothing left to run.
+        match event_loop.dispatch(None, &mut state) {
+            Ok(()) => dispatch_failures.succeeded(),
+            Err(error) => match dispatch_failures.failed(Instant::now()) {
+                render_failure::FailureVerdict::Retry => {
+                    error!(error = ?error, "tty event loop dispatch failed; continuing");
+                }
+                render_failure::FailureVerdict::Sustained => {
+                    error!(
+                        error = ?error,
+                        "tty event loop dispatch keeps failing; shutting down"
+                    );
+                    break;
+                }
+            },
         }
 
         // Gated post-dispatch maintenance.

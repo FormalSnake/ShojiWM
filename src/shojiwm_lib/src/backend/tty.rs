@@ -616,6 +616,19 @@ impl std::error::Error for SwapchainAllocationFailed {}
 
 const ALLOCATION_RETRY_DELAY: Duration = Duration::from_millis(250);
 
+fn error_chain_has<E: std::error::Error + 'static>(
+    error: &(dyn std::error::Error + 'static),
+) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if error.is::<E>() {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
 /// The window's close-animation copy is wanted: the window is on screen. A
 /// window that is not keeps none, and gets a fresh one when its close starts
 /// (`capture_live_snapshot_for_close`) or when it is drawn again.
@@ -919,8 +932,8 @@ fn error_chain_has_drm_test_failed(error: &(dyn std::error::Error + 'static)) ->
 /// post-resume page flip into `tty render iteration failed; shutting down` --
 /// the compositor exiting and taking the whole login session with it, several
 /// seconds after the output had connected perfectly well. Both deserve the same
-/// bounded surface rebuild. `reset_surface_after_commit_failure` still ends the
-/// session if one CRTC keeps failing inside its window, so a configuration the
+/// bounded surface rebuild. `reset_surface_after_commit_failure` retires the
+/// output if one CRTC keeps failing inside its window, so a configuration the
 /// kernel will never accept cannot spin the render loop forever.
 ///
 /// Deliberately narrow. EACCES is handled earlier (the session-paused path, and
@@ -977,8 +990,8 @@ fn error_chain_has_rejected_commit(error: &(dyn std::error::Error + 'static)) ->
 /// no flip pending at suspend time is unaffected.
 ///
 /// `reset_surface_after_commit_failure` bounds this at 3 resets per 10s, so a
-/// CRTC that is genuinely wedged still ends the session rather than spinning the
-/// render loop forever.
+/// CRTC that is genuinely wedged is retired rather than spinning the render
+/// loop forever.
 fn error_chain_has_busy_commit(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(error) = current {
@@ -989,6 +1002,26 @@ fn error_chain_has_busy_commit(error: &(dyn std::error::Error + 'static)) -> boo
                     if access.source.kind() == std::io::ErrorKind::ResourceBusy
             )
         }) {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+/// Whether a commit error chain carries one of `errnos`, from the kernel
+/// (`DrmError::Access`) or a bare I/O error.
+fn error_chain_has_errno(error: &(dyn std::error::Error + 'static), errnos: &[i32]) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        let io = match error.downcast_ref::<DrmError>() {
+            Some(DrmError::Access(access)) => Some(&access.source),
+            _ => error.downcast_ref::<std::io::Error>(),
+        };
+        if io
+            .and_then(std::io::Error::raw_os_error)
+            .is_some_and(|errno| errnos.contains(&errno))
+        {
             return true;
         }
         current = error.source();
@@ -1461,7 +1494,9 @@ pub(crate) fn fullscreen_scanout_window(
                         .data_map
                         .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>(
                     ) {
-                        let data = data.lock().unwrap();
+                        let data = data
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         title = data.title.clone();
                         app_id = data.app_id.clone();
                     }
@@ -2241,6 +2276,7 @@ pub fn resume_tty_session(state: &mut ShojiWM) {
     // above (the scanner already holds them as connected), so drive their retry
     // explicitly. Forced due now: this is the moment DRM master comes back, and
     // waiting out the normal interval leaves the panel dark meanwhile.
+    unpark_retired_connectors(state, None);
     let now = Instant::now();
     for pending in &mut state.pending_connector_retries {
         pending.next_attempt_at = now;
@@ -2682,6 +2718,7 @@ pub struct BackendData {
     /// atomic commit tests. Bounds the recovery path: a configuration the
     /// kernel keeps rejecting must not turn into an endless reset loop.
     surface_reset_attempts: HashMap<crtc::Handle, (Instant, u32)>,
+    render_failures: HashMap<crtc::Handle, crate::backend::render_failure::FailureRun>,
 }
 
 fn driver_load_error(path: &Path, step: &str, error: &dyn std::fmt::Display) -> std::io::Error {
@@ -2921,14 +2958,42 @@ pub fn device_added(
 
     let drm_loop_handle = loop_handle.clone();
     let drm_events = loop_handle.insert_source(drm_events, move |event, metadata, state| {
-        if let DrmEvent::VBlank(crtc) = event {
-            trace!(?node, ?crtc, "received drm vblank");
-            frame_finish(state, &drm_loop_handle, node, crtc, metadata);
-            // The next frame can start now, and it should show where the pointer is: this
-            // is what keeps a drag's redraws in step with the display. Not any earlier:
-            // without a driver timestamp, `frame_finish` takes the time it runs for the
-            // time of the flip.
-            state.flush_pointer_dispatch();
+        match event {
+            DrmEvent::VBlank(crtc) => {
+                trace!(?node, ?crtc, "received drm vblank");
+                frame_finish(state, &drm_loop_handle, node, crtc, metadata);
+                // The next frame can start now, and it should show where the pointer is: this
+                // is what keeps a drag's redraws in step with the display. Not any earlier:
+                // without a driver timestamp, `frame_finish` takes the time it runs for the
+                // time of the flip.
+                state.flush_pointer_dispatch();
+            }
+            DrmEvent::Error(err) => {
+                // The event names no CRTC. A flip whose completion was lost in the failed
+                // read never finishes, and its output never draws again, so every output
+                // still waiting for one is rebuilt.
+                let waiting: Vec<crtc::Handle> = state
+                    .tty_backends
+                    .get(&node)
+                    .map(|backend| {
+                        backend
+                            .surfaces
+                            .iter()
+                            .filter(|(_, surface)| surface.frame_pending)
+                            .map(|(crtc, _)| *crtc)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                warn!(
+                    ?node,
+                    ?err,
+                    ?waiting,
+                    "drm event read failed; resetting outputs waiting on a flip"
+                );
+                for crtc in waiting {
+                    reset_surface_after_commit_failure(state, node, crtc);
+                }
+            }
         }
     })?;
 
@@ -2940,6 +3005,7 @@ pub fn device_added(
         supports_fp16,
         surfaces: HashMap::new(),
         surface_reset_attempts: HashMap::new(),
+        render_failures: HashMap::new(),
         drm_events,
     };
     state.tty_backends.insert(node, backend);
@@ -4465,16 +4531,7 @@ fn render_queued_surface_after_frame_finish(
             );
         }
         Ok(RenderSurfaceOutcome::CommitFailed) => {
-            if let Err(err) = reset_surface_after_commit_failure(state, node, crtc) {
-                // This path was never fatal; stay consistent and let the
-                // main render loop decide when a reset storm ends the session.
-                warn!(
-                    ?node,
-                    ?crtc,
-                    error = ?err,
-                    "surface reset after follow-up commit failure did not recover",
-                );
-            }
+            reset_surface_after_commit_failure(state, node, crtc);
         }
         Err(err) => {
             warn!(
@@ -5035,14 +5092,10 @@ pub fn render_if_needed(
 
     let nodes: Vec<_> = state.tty_backends.keys().copied().collect();
     for node in nodes {
-        let crtcs: Vec<_> = state
-            .tty_backends
-            .get(&node)
-            .unwrap()
-            .surfaces
-            .keys()
-            .copied()
-            .collect();
+        let Some(backend) = state.tty_backends.get(&node) else {
+            continue;
+        };
+        let crtcs: Vec<_> = backend.surfaces.keys().copied().collect();
 
         for crtc in crtcs {
             let outcome = render_surface(state, loop_handle, node, crtc)?;
@@ -5068,18 +5121,17 @@ pub fn render_if_needed(
                     // An invalid screen configuration is expected right after
                     // resume when the connector topology changed during
                     // sleep. Rebuild the surface instead of exiting the
-                    // session; only a repeated reset storm propagates as
-                    // fatal.
-                    reset_surface_after_commit_failure(state, node, crtc)?;
+                    // session; a reset storm retires the output.
+                    reset_surface_after_commit_failure(state, node, crtc);
                 }
                 RenderSurfaceOutcome::Processed => {
-                    let output_name = state
+                    if let Some(surface) = state
                         .tty_backends
                         .get(&node)
                         .and_then(|backend| backend.surfaces.get(&crtc))
-                        .map(|surface| surface.output.name())
-                        .unwrap();
-                    processed_outputs.push(output_name);
+                    {
+                        processed_outputs.push(surface.output.name());
+                    }
                 }
             }
         }
@@ -5770,7 +5822,84 @@ fn note_render_surface_skipped(
     }
 }
 
+/// A frame that fails to render or panics is dropped and retried, and an output
+/// whose frames keep failing is retired (`retire_surface`): neither ends the
+/// session. Errors the config caused still reach `render_if_needed`'s caller,
+/// which reports them.
 fn render_surface(
+    state: &mut ShojiWM,
+    loop_handle: &LoopHandle<'_, ShojiWM>,
+    node: DrmNode,
+    crtc: crtc::Handle,
+) -> Result<RenderSurfaceOutcome, Box<dyn std::error::Error>> {
+    let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        render_surface_frame(state, loop_handle, node, crtc)
+    }));
+    match rendered {
+        Ok(Ok(outcome)) => {
+            if matches!(outcome, RenderSurfaceOutcome::Processed)
+                && let Some(backend) = state.tty_backends.get_mut(&node)
+            {
+                backend.render_failures.remove(&crtc);
+            }
+            Ok(outcome)
+        }
+        Ok(Err(err)) if render_error_is_config_caused(err.as_ref()) => Err(err),
+        Ok(Err(err)) => {
+            warn!(
+                ?node,
+                ?crtc,
+                ?err,
+                "tty render failed; dropping the frame and retrying",
+            );
+            if note_render_failure(state, node, crtc)
+                && let Some(surface) = state
+                    .tty_backends
+                    .get_mut(&node)
+                    .and_then(|backend| backend.surfaces.get_mut(&crtc))
+            {
+                handle_allocation_failure(surface, loop_handle, node, crtc);
+            }
+            Ok(RenderSurfaceOutcome::Skipped)
+        }
+        Err(_) => {
+            // The panic hook has logged the payload and backtrace.
+            error!(
+                ?node,
+                ?crtc,
+                "tty render panicked; dropping the frame and rebuilding the output",
+            );
+            if note_render_failure(state, node, crtc) {
+                reset_surface_after_commit_failure(state, node, crtc);
+            }
+            Ok(RenderSurfaceOutcome::Skipped)
+        }
+    }
+}
+
+/// Count a failed frame. False once the output has been retired for it.
+fn note_render_failure(state: &mut ShojiWM, node: DrmNode, crtc: crtc::Handle) -> bool {
+    use crate::backend::render_failure::FailureVerdict;
+    let Some(backend) = state.tty_backends.get_mut(&node) else {
+        return false;
+    };
+    let run = backend.render_failures.entry(crtc).or_default();
+    match run.failed(Instant::now()) {
+        FailureVerdict::Retry => true,
+        FailureVerdict::Sustained => {
+            let failures = run.count();
+            retire_surface(
+                state,
+                node,
+                crtc,
+                &format!("{failures} frames in a row failed to render"),
+            );
+            false
+        }
+    }
+}
+
+fn render_surface_frame(
     state: &mut ShojiWM,
     loop_handle: &LoopHandle<'_, ShojiWM>,
     node: DrmNode,
@@ -6250,9 +6379,12 @@ fn render_surface(
             Some(render_node) => {
                 let [backend, render_backend] =
                     tty_backends.get_disjoint_mut([&node, &render_node]);
-                (backend.unwrap(), render_backend)
+                (backend, render_backend)
             }
-            None => (tty_backends.get_mut(&node).unwrap(), None),
+            None => (tty_backends.get_mut(&node), None),
+        };
+        let Some(backend) = backend else {
+            return Ok(RenderSurfaceOutcome::Skipped);
         };
         let BackendData {
             renderer: output_renderer,
@@ -6263,7 +6395,9 @@ fn render_surface(
             Some(render_backend) => (&mut render_backend.renderer, Some(output_renderer)),
             None => (output_renderer, None),
         };
-        let surface = surfaces.get_mut(&crtc).unwrap();
+        let Some(surface) = surfaces.get_mut(&crtc) else {
+            return Ok(RenderSurfaceOutcome::Skipped);
+        };
         let render_started_at = Instant::now();
         // Rendering ahead: the flip of the previous frame is still in flight and this frame
         // is for the vblank after it (see `render_ahead_allowed`). Its prediction for the
@@ -6343,7 +6477,7 @@ fn render_surface(
                             .get::<std::sync::Mutex<CursorImageAttributes>>()
                             .unwrap()
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .hotspot
                     })
                 } else {
@@ -6530,7 +6664,23 @@ fn render_surface(
                 .composition_windows
                 .insert(output.name(), composition_windows);
         }
-        let mut built = built?;
+        let mut built = match built {
+            Ok(built) => built,
+            Err(err)
+                if error_chain_has::<crate::backend::composition::TextureTargetAllocationFailed>(
+                    err.as_ref(),
+                ) =>
+            {
+                warn!(
+                    output = %output.name(),
+                    ?err,
+                    "composition texture allocation failed; dropping the frame and retrying",
+                );
+                handle_allocation_failure(surface, loop_handle, node, crtc);
+                return Ok(RenderSurfaceOutcome::Skipped);
+            }
+            Err(err) => return Err(err),
+        };
         for snapshot in live_window_snapshots
             .values()
             .chain(complete_window_snapshots.values())
@@ -7745,6 +7895,26 @@ fn render_surface(
                                 "tty queue_frame was rejected by the kernel; requesting surface reset",
                             );
                             return Ok(RenderSurfaceOutcome::CommitFailed);
+                        }
+                        // The kernel could not find memory for the commit (a fullscreen game
+                        // holding the card), or the device is going away and udev's removal
+                        // follows. Neither is this configuration's fault.
+                        if error_chain_has_errno(&err, &[libc::ENOMEM, libc::ENOSPC]) {
+                            warn!(
+                                output = %output.name(),
+                                ?err,
+                                "tty queue_frame ran out of memory; dropping the frame and retrying",
+                            );
+                            handle_allocation_failure(surface, loop_handle, node, crtc);
+                            return Ok(RenderSurfaceOutcome::Skipped);
+                        }
+                        if error_chain_has_errno(&err, &[libc::ENODEV]) {
+                            warn!(
+                                output = %output.name(),
+                                ?err,
+                                "tty queue_frame found the device gone; skipping the frame",
+                            );
+                            return Ok(RenderSurfaceOutcome::Skipped);
                         }
                         return Err(Box::new(err));
                     }
@@ -13676,6 +13846,9 @@ pub struct PendingConnectorRetry {
     pub connector: connector::Info,
     pub attempts: u32,
     pub next_attempt_at: Instant,
+    /// Retired by `retire_surface`: not retried until its device changes or the session
+    /// resumes.
+    pub parked: bool,
 }
 
 /// Bounded, for the same reason `reset_surface_after_commit_failure` is bounded:
@@ -13747,7 +13920,20 @@ fn queue_connector_retry(
         connector,
         attempts: 0,
         next_attempt_at,
+        parked: false,
     });
+}
+
+/// Connect the outputs `retire_surface` gave up on again, at the next tty maintenance tick.
+pub fn unpark_retired_connectors(state: &mut ShojiWM, node: Option<DrmNode>) {
+    let now = Instant::now();
+    for pending in &mut state.pending_connector_retries {
+        if pending.parked && node.is_none_or(|node| node == pending.node) {
+            pending.parked = false;
+            pending.attempts = 0;
+            pending.next_attempt_at = now;
+        }
+    }
 }
 
 /// Re-attempt connectors whose first `connector_connected` failed.
@@ -13775,6 +13961,10 @@ pub fn retry_pending_connectors(state: &mut ShojiWM) {
             .get(&entry.node)
             .is_some_and(|backend| backend.surfaces.contains_key(&entry.crtc))
         {
+            continue;
+        }
+        if entry.parked {
+            keep.push(entry);
             continue;
         }
         entry.attempts += 1;
@@ -14249,19 +14439,15 @@ pub fn device_changed(
 /// topology cannot satisfy, so tear it down and reconnect the output through
 /// the normal hotplug path instead of exiting the session.
 ///
-/// Returns `Err` only when the same CRTC keeps failing in a tight window —
-/// the last-resort fatal path so a configuration the kernel
-/// always rejects cannot spin the render loop forever.
-fn reset_surface_after_commit_failure(
-    state: &mut ShojiWM,
-    node: DrmNode,
-    crtc: crtc::Handle,
-) -> Result<(), Box<dyn std::error::Error>> {
+/// A CRTC that keeps failing in a tight window is retired (`retire_surface`)
+/// so a configuration the kernel always rejects cannot spin the render loop
+/// forever.
+fn reset_surface_after_commit_failure(state: &mut ShojiWM, node: DrmNode, crtc: crtc::Handle) {
     const MAX_RESETS_PER_WINDOW: u32 = 3;
     const RESET_WINDOW: Duration = Duration::from_secs(10);
 
     let Some(backend) = state.tty_backends.get_mut(&node) else {
-        return Ok(());
+        return;
     };
     let now = Instant::now();
     let entry = backend
@@ -14273,11 +14459,16 @@ fn reset_surface_after_commit_failure(
     }
     entry.1 += 1;
     if entry.1 > MAX_RESETS_PER_WINDOW {
-        return Err(format!(
-            "giving up on crtc {crtc:?}: {MAX_RESETS_PER_WINDOW} surface resets within \
-             {RESET_WINDOW:?} did not produce a working configuration"
-        )
-        .into());
+        retire_surface(
+            state,
+            node,
+            crtc,
+            &format!(
+                "{MAX_RESETS_PER_WINDOW} surface resets within {RESET_WINDOW:?} did not \
+                 produce a working configuration"
+            ),
+        );
+        return;
     }
 
     let connector = backend
@@ -14294,7 +14485,17 @@ fn reset_surface_after_commit_failure(
             ?crtc,
             "no connector mapped to failing crtc; rescanning device"
         );
-        return device_changed(state, node);
+        if let Err(err) = device_changed(state, node) {
+            warn!(
+                ?node,
+                ?err,
+                "rescanning the device after a failed commit failed; rescanning again at session resume",
+            );
+            if !state.pending_tty_device_changes.contains(&node) {
+                state.pending_tty_device_changes.push(node);
+            }
+        }
+        return;
     };
 
     info!(
@@ -14319,7 +14520,52 @@ fn reset_surface_after_commit_failure(
         );
     }
     state.request_full_damage();
-    Ok(())
+}
+
+/// Give up on an output that cannot be shown, without ending the session: it is
+/// disconnected as if unplugged, so its windows move to the outputs that work,
+/// and connected again at the next change of its device or session resume
+/// (`unpark_retired_connectors`).
+fn retire_surface(state: &mut ShojiWM, node: DrmNode, crtc: crtc::Handle, reason: &str) {
+    let Some(backend) = state.tty_backends.get_mut(&node) else {
+        return;
+    };
+    backend.render_failures.remove(&crtc);
+    backend.surface_reset_attempts.remove(&crtc);
+    let connector = backend
+        .drm_scanner
+        .crtcs()
+        .find(|(_, scanned_crtc)| *scanned_crtc == crtc)
+        .map(|(info, _)| info.clone());
+    error!(
+        ?node,
+        ?crtc,
+        reason,
+        "giving up on tty output until its device changes or the session resumes",
+    );
+    match connector {
+        Some(connector) => {
+            connector_disconnected(state, node, crtc, connector.clone());
+            queue_connector_retry(state, node, crtc, connector);
+            if let Some(pending) = state
+                .pending_connector_retries
+                .iter_mut()
+                .find(|pending| pending.node == node && pending.crtc == crtc)
+            {
+                pending.parked = true;
+            }
+        }
+        None => {
+            if let Some(surface) = backend.surfaces.remove(&crtc) {
+                forget_output(state, &surface.output);
+            }
+            if !state.pending_tty_device_changes.contains(&node) {
+                state.pending_tty_device_changes.push(node);
+            }
+        }
+    }
+    state.notify_runtime_outputs_changed();
+    state.request_full_damage();
 }
 
 pub fn device_removed(state: &mut ShojiWM, node: DrmNode) {
@@ -16633,7 +16879,7 @@ fn tty_window_stack_elements(
                             existing.rect = full_rect;
                             complete_window_snapshots.insert(window_id.clone(), existing.clone());
                             if crate::env_flag!("SHOJI_TRANSFORM_SNAPSHOT_DEBUG") {
-                                let commit = existing.damage.lock().unwrap().current_commit();
+                                let commit = existing.damage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current_commit();
                                 tracing::info!(
                                     window_id = %window_id,
                                     commit = ?commit,
@@ -16651,7 +16897,7 @@ fn tty_window_stack_elements(
                             )
                         });
                         let prev_commit = existing_complete.as_ref()
-                            .map(|s| s.damage.lock().unwrap().current_commit());
+                            .map(|s| s.damage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current_commit());
                         tracing::info!(
                             window_id = %window_id,
                             full_rect = ?full_rect,
@@ -16687,7 +16933,7 @@ fn tty_window_stack_elements(
                         capture_started_at.elapsed().as_secs_f64() * 1000.0;
                     captured.ok().flatten().map(|mut snapshot| {
                         if crate::env_flag!("SHOJI_TRANSFORM_SNAPSHOT_DEBUG") {
-                            let commit = snapshot.damage.lock().unwrap().current_commit();
+                            let commit = snapshot.damage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current_commit();
                             tracing::info!(
                                 window_id = %window_id,
                                 commit = ?commit,
@@ -16701,7 +16947,7 @@ fn tty_window_stack_elements(
                 })
                 .and_then(|snapshot| {
                     if crate::env_flag!("SHOJI_TRANSFORM_SNAPSHOT_DEBUG") {
-                        let commit = snapshot.damage.lock().unwrap().current_commit();
+                        let commit = snapshot.damage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current_commit();
                         tracing::info!(
                             window_id = %window_id,
                             commit = ?commit,

@@ -201,7 +201,10 @@ pub fn capture_snapshot<E: RenderElement<GlesRenderer>>(
 
     if let Some(rects) = buffer_damage {
         if !rects.is_empty() {
-            let mut damage = snapshot.damage.lock().unwrap();
+            let mut damage = snapshot
+                .damage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let before = damage.current_commit();
             damage.add(rects.iter().copied());
             let after = damage.current_commit();
@@ -215,7 +218,11 @@ pub fn capture_snapshot<E: RenderElement<GlesRenderer>>(
                 );
             }
         } else if crate::env_flag!("SHOJI_TRANSFORM_SNAPSHOT_DEBUG") {
-            let commit = snapshot.damage.lock().unwrap().current_commit();
+            let commit = snapshot
+                .damage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .current_commit();
             tracing::info!(
                 commit = ?commit,
                 age,
@@ -223,7 +230,11 @@ pub fn capture_snapshot<E: RenderElement<GlesRenderer>>(
             );
         }
     } else if crate::env_flag!("SHOJI_TRANSFORM_SNAPSHOT_DEBUG") {
-        let commit = snapshot.damage.lock().unwrap().current_commit();
+        let commit = snapshot
+            .damage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current_commit();
         tracing::info!(
             commit = ?commit,
             "transform snapshot capture skipped (no render damage)"
@@ -276,7 +287,10 @@ pub fn duplicate_snapshot(
         .map_err(|_| GlesError::FramebufferBindingError)?;
     drop(framebuffer);
     {
-        let mut damage = duplicated.damage.lock().unwrap();
+        let mut damage = duplicated
+            .damage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         damage.add([Rectangle::from_size(duplicated.texture.size())]);
     }
 
@@ -332,7 +346,12 @@ pub fn closing_snapshot_element(
         )
             .into(),
     ));
-    let damage_snapshot = snapshot.live.damage.lock().unwrap().snapshot();
+    let damage_snapshot = snapshot
+        .live
+        .damage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot();
 
     Some(TextureRenderElement::from_texture_with_damage(
         snapshot.live.id.clone(),
@@ -375,7 +394,11 @@ pub fn live_snapshot_element(
         )
             .into(),
     ));
-    let damage_snapshot = snapshot.damage.lock().unwrap().snapshot();
+    let damage_snapshot = snapshot
+        .damage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot();
 
     Some(TextureRenderElement::from_texture_with_damage(
         snapshot.id.clone(),

@@ -765,6 +765,9 @@ pub struct ShojiWM {
     pub xwayland_shell_state: XWaylandShellState,
     pub xwayland: Option<XWayland>,
     pub xwm: Option<X11Wm>,
+    /// The last WM whose X server went away, kept until the next one does (see
+    /// `XwmHandler::disconnected`).
+    pub disconnected_xwm: Option<X11Wm>,
     pub xdisplay: Option<u32>,
     pub xwayland_satellite: Option<SatelliteInstance>,
     /// Refresh rate advertised to Xwayland-like clients through `wl_output.mode`.
@@ -1464,7 +1467,7 @@ impl ShojiWM {
         if let Some(window) = self
             .previous_window_keyboard_focus_owner
             .as_ref()
-            .filter(|root| root.alive())
+            .filter(|root| self.surface_client_alive(root))
             .and_then(|root| self.window_for_root_surface(root))
             .filter(|window| self.window_allows_input(window))
             .cloned()
@@ -1491,7 +1494,7 @@ impl ShojiWM {
 
     fn prune_keyboard_focus_targets(&mut self) {
         if let Some(surface) = self.layer_shell_on_demand_focus.as_ref() {
-            let alive = surface.alive();
+            let alive = self.surface_client_alive(surface.wl_surface());
             let mapped = self.space.outputs().any(|output| {
                 let layers = layer_map_for_output(output);
                 layers.layer_geometry(surface).is_some()
@@ -1518,7 +1521,7 @@ impl ShojiWM {
                     .elements()
                     .any(|window| Self::window_matches_root_surface(window, owner))
             });
-            let focus_still_valid = surface.alive()
+            let focus_still_valid = self.surface_client_alive(surface)
                 && self
                     .space
                     .elements()
@@ -1710,14 +1713,19 @@ impl ShojiWM {
     /// focus from it then sends `wl_keyboard.leave` naming a dead object, which wayland-backend
     /// panics on inside the destructor, aborting the compositor. Once the client is gone its
     /// keyboards are gone too, so in that case the focus moves after this dispatch.
-    pub fn update_keyboard_focus_after_destroy(&mut self, surface: &WlSurface) {
-        if surface.alive() {
-            self.update_keyboard_focus(SERIAL_COUNTER.next_serial());
-        } else {
-            self.loop_handle.insert_idle(|state| {
-                state.update_keyboard_focus(SERIAL_COUNTER.next_serial());
-            });
-        }
+    /// Called from `destroyed` hooks, which can run inside libwayland's destruction of the
+    /// client, where an event sent to it cannot be delivered and a panic cannot unwind. The
+    /// focus change sends events, so it runs once the dispatch is over.
+    pub fn update_keyboard_focus_after_destroy(&mut self) {
+        self.loop_handle.insert_idle(|state| {
+            state.update_keyboard_focus(SERIAL_COUNTER.next_serial());
+        });
+    }
+
+    /// Whether the surface and its client are still there. `alive()` stays true for the
+    /// surfaces of a client libwayland is part way through destroying.
+    pub fn surface_client_alive(&self, surface: &WlSurface) -> bool {
+        self.display_handle.get_client(surface.id()).is_ok()
     }
 
     fn should_defer_initial_keyboard_focus(&self, focus: Option<&WlSurface>) -> bool {
@@ -2250,6 +2258,7 @@ impl ShojiWM {
             xwayland_shell_state,
             xwayland: None,
             xwm: None,
+            disconnected_xwm: None,
             xdisplay: None,
             xwayland_satellite: None,
             xwayland_refresh_override_mhz: Arc::new(AtomicI32::new(0)),
@@ -2807,15 +2816,25 @@ impl ShojiWM {
                     // or more requests. The TTY main loop then decides when to perform the
                     // pre-render refresh/cleanup work.
                     // Safety: we don't drop the display
+                    // An error from the display ends no session: the source is level
+                    // triggered, so whatever is left to read is dispatched on the next wake.
                     let dispatched = match unsafe { display.get_mut().dispatch_clients(state) } {
                         Ok(dispatched) => dispatched,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            return Ok(PostAction::Continue);
+                        }
                         Err(error) => {
                             error!(
                                 error = ?error,
                                 raw_os_error = ?error.raw_os_error(),
                                 "failed to dispatch wayland client requests"
                             );
-                            return Err(error);
+                            return Ok(PostAction::Continue);
                         }
                     };
                     if dispatched > 0 {

@@ -272,7 +272,13 @@ where
                     return;
                 }
 
-                let buffer_size = output.current_mode().unwrap().size;
+                let Some(mode) = output.current_mode() else {
+                    trace!(output = %output.name(), "screencopy client requested output with no mode");
+                    let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+                    frame.failed();
+                    return;
+                };
+                let buffer_size = mode.size;
                 let region_loc = Point::from((0, 0));
 
                 (frame, overlay_cursor, buffer_size, region_loc, output)
@@ -306,9 +312,14 @@ where
                     return;
                 }
 
+                let Some(mode) = output.current_mode() else {
+                    trace!(output = %output.name(), "screencopy client requested output with no mode");
+                    let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+                    frame.failed();
+                    return;
+                };
                 let output_transform = output.current_transform();
-                let output_physical_size =
-                    output_transform.transform_size(output.current_mode().unwrap().size);
+                let output_physical_size = output_transform.transform_size(mode.size);
                 let output_rect = Rectangle::from_size(output_physical_size);
 
                 let rect = Rectangle::new(Point::from((x, y)), Size::from((width, height)));
@@ -380,7 +391,10 @@ where
         }
 
         let state = state.screencopy_state();
-        let queue = state.queues.get_mut(manager).unwrap();
+        let Some(queue) = state.queues.get_mut(manager) else {
+            frame.failed();
+            return;
+        };
         queue.pending_frames.insert(frame);
     }
 
@@ -569,7 +583,9 @@ where
         );
 
         let state = state.screencopy_state();
-        let queue = state.queues.get_mut(manager).unwrap();
+        let Some(queue) = state.queues.get_mut(manager) else {
+            return;
+        };
         queue.pending_frames.remove(frame);
         if queue.is_empty() && !manager.is_alive() {
             state.queues.remove(manager);

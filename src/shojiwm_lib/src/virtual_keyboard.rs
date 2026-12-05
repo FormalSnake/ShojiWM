@@ -321,13 +321,17 @@ impl VirtualKeyboardHandler for ShojiWM {
         let Some(virtual_keyboard) = self.virtual_keyboards.remove(keyboard) else {
             return;
         };
-        self.release_held_keys(&virtual_keyboard.device.id);
-        if self
-            .active_virtual_keymap
-            .as_ref()
-            .is_some_and(|active| active.keymap_serial == virtual_keyboard.keymap_serial)
-        {
-            self.restore_session_keymap();
-        }
+        // Releasing keys and restoring the keymap send events, and this can run inside
+        // libwayland's destruction of the client; see `update_keyboard_focus_after_destroy`.
+        self.loop_handle.insert_idle(move |state| {
+            state.release_held_keys(&virtual_keyboard.device.id);
+            if state
+                .active_virtual_keymap
+                .as_ref()
+                .is_some_and(|active| active.keymap_serial == virtual_keyboard.keymap_serial)
+            {
+                state.restore_session_keymap();
+            }
+        });
     }
 }

@@ -11,6 +11,9 @@ use smithay::{
     render_elements,
     utils::{Physical, Point, Scale},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CURSOR_IMPORT_FAILING: AtomicBool = AtomicBool::new(false);
 
 pub struct PointerElement {
     buffer: Option<MemoryRenderBuffer>,
@@ -76,24 +79,30 @@ where
         match &self.status {
             CursorImageStatus::Hidden => vec![],
             CursorImageStatus::Named(_) => {
-                if let Some(buffer) = self.buffer.as_ref() {
-                    vec![
-                        PointerRenderElement::<R>::from(
-                            MemoryRenderBufferRenderElement::from_buffer(
-                                renderer,
-                                location.to_f64(),
-                                buffer,
-                                None,
-                                None,
-                                None,
-                                Kind::Cursor,
-                            )
-                            .expect("cursor buffer import should succeed"),
-                        )
-                        .into(),
-                    ]
-                } else {
-                    vec![]
+                let Some(buffer) = self.buffer.as_ref() else {
+                    return vec![];
+                };
+                match MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    location.to_f64(),
+                    buffer,
+                    None,
+                    None,
+                    None,
+                    Kind::Cursor,
+                ) {
+                    Ok(element) => {
+                        CURSOR_IMPORT_FAILING.store(false, Ordering::Relaxed);
+                        vec![PointerRenderElement::<R>::from(element).into()]
+                    }
+                    Err(err) => {
+                        // A GPU short of memory refuses the upload every frame until it frees
+                        // some; the frame goes on without a cursor meanwhile.
+                        if !CURSOR_IMPORT_FAILING.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(?err, "cursor image upload failed; drawing no cursor");
+                        }
+                        vec![]
+                    }
                 }
             }
             CursorImageStatus::Surface(surface) => {

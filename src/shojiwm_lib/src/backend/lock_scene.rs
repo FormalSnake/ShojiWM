@@ -78,7 +78,9 @@ fn selections() -> &'static Mutex<Selections> {
 
 /// Apply only at a frame boundary, before collecting GPU buffer holds.
 pub(crate) fn apply_pending() {
-    let mut slot = selections().lock().unwrap();
+    let mut slot = selections()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(next) = slot.pending.take() {
         slot.current = Some(next);
     }
@@ -101,7 +103,7 @@ pub(crate) fn locker_ready(surface: &LockSurface) -> bool {
 pub(crate) fn window_selected(window: &Window) -> bool {
     selections()
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .current
         .as_ref()
         .is_some_and(|selection| {
@@ -122,7 +124,9 @@ pub fn configure(owner: &Arc<AtomicBool>, background: BackgroundSelection) -> io
     if !owner.load(Ordering::Acquire) {
         return Err(io::Error::other("Lock background runtime is inactive"));
     }
-    let mut slot = selections().lock().unwrap();
+    let mut slot = selections()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let owner = Arc::downgrade(owner);
     if slot
         .pending
@@ -161,7 +165,7 @@ where
 {
     let background = selections()
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .current
         .as_ref()
         .map(OwnedSelection::current)

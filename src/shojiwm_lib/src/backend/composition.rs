@@ -1307,6 +1307,23 @@ fn below_nodes<'a, E>(
         .collect()
 }
 
+/// A composition texture could not be created or bound, which on a GPU short of
+/// memory is the same failure as a swapchain buffer that cannot be allocated.
+#[derive(Debug)]
+pub struct TextureTargetAllocationFailed(pub GlesError);
+
+impl std::fmt::Display for TextureTargetAllocationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "composition texture allocation failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for TextureTargetAllocationFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 /// An offscreen texture a plan renders into, redrawn incrementally.
 pub struct TextureTarget {
     context: ContextId<GlesTexture>,
@@ -1327,7 +1344,7 @@ impl TextureTarget {
         scale: Scale<f64>,
         elements: &[E],
         clear_color: [f32; 4],
-    ) -> Result<TextureTarget, GlesError> {
+    ) -> Result<TextureTarget, Box<dyn std::error::Error>> {
         let reusable = existing.filter(|target| {
             target.context == renderer.context_id()
                 && target.texture.size() == (size.w, size.h).into()
@@ -1348,7 +1365,8 @@ impl TextureTarget {
                         renderer,
                         Fourcc::Abgr8888,
                         (size.w, size.h).into(),
-                    )?,
+                    )
+                    .map_err(TextureTargetAllocationFailed)?,
                     tracker: OutputDamageTracker::new(size, scale, Transform::Normal),
                     id: Id::new(),
                     damage: Arc::new(Mutex::new(DamageBag::new(4))),
@@ -1359,7 +1377,9 @@ impl TextureTarget {
             ),
         };
         let damage = {
-            let mut framebuffer = renderer.bind(&mut target.texture)?;
+            let mut framebuffer = renderer
+                .bind(&mut target.texture)
+                .map_err(TextureTargetAllocationFailed)?;
             let result = target
                 .tracker
                 .render_output(renderer, &mut framebuffer, age, elements, clear_color)
@@ -1381,11 +1401,15 @@ impl TextureTarget {
             target
                 .damage
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .add([Rectangle::from_size(target.texture.size())]);
             target.generation = target.generation.wrapping_add(1);
         } else if !rects.is_empty() {
-            target.damage.lock().unwrap().add(rects);
+            target
+                .damage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .add(rects);
             target.generation = target.generation.wrapping_add(1);
         }
         Ok(target)
@@ -1437,7 +1461,10 @@ pub(crate) fn texture_element(
         Some(Rectangle::from_size((size.w as f64, size.h as f64).into())),
         Some(logical),
         None,
-        damage.lock().unwrap().snapshot(),
+        damage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot(),
         Kind::Unspecified,
     )
 }

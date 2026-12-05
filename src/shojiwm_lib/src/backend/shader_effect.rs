@@ -1618,7 +1618,7 @@ impl Drop for MultiTextureStageProgram {
     fn drop(&mut self) {
         // The last Arc may be dropped without this program's GL context current.
         // Keep the handle until the owning cache can delete it in that context.
-        self.retired_programs.lock().unwrap().push(self.program);
+        self.retired_programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(self.program);
     }
 }
 
@@ -1636,7 +1636,7 @@ unsafe fn delete_retired_multi_texture_programs(
     gl: &ffi::Gles2,
     retired_programs: &Mutex<Vec<ffi::types::GLuint>>,
 ) {
-    for program in retired_programs.lock().unwrap().drain(..) {
+    for program in retired_programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..) {
         unsafe { gl.DeleteProgram(program) };
     }
 }
@@ -3138,7 +3138,7 @@ fn compile_shader_program(
             .expect("shader effect cache should be initialized")
             .0
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&cache_key);
     }
     if let Some(program) = renderer
@@ -3148,7 +3148,7 @@ fn compile_shader_program(
         .expect("shader effect cache should be initialized")
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&cache_key)
         .cloned()
     {
@@ -3195,7 +3195,7 @@ fn compile_shader_program(
         .expect("shader effect cache should be initialized")
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(cache_key, program.clone());
     Ok(program)
 }
@@ -3507,7 +3507,7 @@ fn blend_shader_programs(renderer: &mut GlesRenderer) -> Result<BlendPrograms, S
         .expect("blend shader cache should be initialized")
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
     {
         return Ok(programs);
@@ -3546,7 +3546,7 @@ fn blend_shader_programs(renderer: &mut GlesRenderer) -> Result<BlendPrograms, S
         .expect("blend shader cache should be initialized")
         .0
         .lock()
-        .unwrap() = Some(programs.clone());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(programs.clone());
 
     Ok(programs)
 }
@@ -3630,7 +3630,7 @@ fn multi_texture_stage_program(
             .expect("multi texture stage cache should be initialized")
             .programs
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&cache_key);
     }
     let retired_programs = renderer
@@ -3643,7 +3643,7 @@ fn multi_texture_stage_program(
     // A retry evicts a cached stand-in, but a caller may still hold an Arc to it.
     // Only the final drop queues deletion. Do not make the context current on
     // healthy cache hits, and leave the queue intact if context activation fails.
-    let cleanup_pending = !retired_programs.lock().unwrap().is_empty();
+    let cleanup_pending = !retired_programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty();
     if cleanup_pending {
         renderer.with_context(|gl| unsafe {
             delete_retired_multi_texture_programs(gl, &retired_programs);
@@ -3656,7 +3656,7 @@ fn multi_texture_stage_program(
         .expect("multi texture stage cache should be initialized")
         .programs
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&cache_key)
         .cloned()
     {
@@ -3728,7 +3728,7 @@ fn multi_texture_stage_program(
         .expect("multi texture stage cache should be initialized")
         .programs
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(cache_key, program.clone());
     Ok(program)
 }
@@ -3770,7 +3770,7 @@ fn compile_texture_program(
             .expect("texture stage cache should be initialized")
             .0
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&cache_key);
     }
     if let Some(program) = renderer
@@ -3780,7 +3780,7 @@ fn compile_texture_program(
         .expect("texture stage cache should be initialized")
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&cache_key)
         .cloned()
     {
@@ -3848,7 +3848,7 @@ fn compile_texture_program(
         .expect("texture stage cache should be initialized")
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(cache_key, program.clone());
     Ok(program)
 }
@@ -3875,7 +3875,7 @@ fn blur_shader_programs(
         .expect("blur shader cache should be initialized")
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
     {
         return Ok(programs);
@@ -3898,7 +3898,7 @@ fn blur_shader_programs(
         .expect("blur shader cache should be initialized")
         .0
         .lock()
-        .unwrap() = Some(programs.clone());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(programs.clone());
     Ok(programs)
 }
 
@@ -5345,7 +5345,7 @@ fn run_effect_pipeline_inner(
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
         static LAST_DUMP: Mutex<Option<HashMap<(i32, i32), Instant>>> = Mutex::new(None);
-        let mut guard = LAST_DUMP.lock().unwrap();
+        let mut guard = LAST_DUMP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let map = guard.get_or_insert_with(HashMap::new);
         let now = Instant::now();
         match map.get(&initial_input_size) {
@@ -6293,7 +6293,7 @@ pub fn solid_white_texture(renderer: &mut GlesRenderer) -> Result<GlesTexture, S
         .expect("solid white texture cache should exist")
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
     {
         return Ok(texture);
@@ -6308,7 +6308,7 @@ pub fn solid_white_texture(renderer: &mut GlesRenderer) -> Result<GlesTexture, S
         .expect("solid white texture cache should exist")
         .0
         .lock()
-        .unwrap() = Some(texture.clone());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(texture.clone());
     Ok(texture)
 }
 
@@ -6337,7 +6337,7 @@ fn load_image_texture(
         .expect("image texture cache should exist")
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&cache_key)
         .cloned()
     {
@@ -6369,7 +6369,7 @@ fn load_image_texture(
         .expect("image texture cache should exist")
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(cache_key, texture.clone());
     Ok(texture)
 }
@@ -6956,16 +6956,16 @@ mod multi_texture_program_tests {
         cache
             .programs
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert("stage".into(), drawing.clone());
-        cache.programs.lock().unwrap().remove("stage");
-        assert!(cache.retired_programs.lock().unwrap().is_empty());
+        cache.programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove("stage");
+        assert!(cache.retired_programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty());
         // The mocked GL function just records deletion, so no real context is needed.
         unsafe { delete_retired_multi_texture_programs(&gl, &cache.retired_programs) };
         assert!(DELETED_PROGRAMS.with(|deleted| deleted.borrow().is_empty()));
 
         drop(drawing);
-        assert_eq!(*cache.retired_programs.lock().unwrap(), vec![7]);
+        assert_eq!(*cache.retired_programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner), vec![7]);
         // Dropping ownership must not itself make any GL call.
         assert!(DELETED_PROGRAMS.with(|deleted| deleted.borrow().is_empty()));
         unsafe { delete_retired_multi_texture_programs(&gl, &cache.retired_programs) };
@@ -6984,11 +6984,11 @@ mod multi_texture_program_tests {
             cache
                 .programs
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert("stage".into(), program(&cache, id));
-            cache.programs.lock().unwrap().remove("stage");
+            cache.programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove("stage");
             unsafe { delete_retired_multi_texture_programs(&gl, &cache.retired_programs) };
-            assert!(cache.retired_programs.lock().unwrap().is_empty());
+            assert!(cache.retired_programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty());
         }
         assert_eq!(
             DELETED_PROGRAMS.with(|deleted| deleted.borrow().clone()),
@@ -7005,8 +7005,8 @@ mod multi_texture_program_tests {
         drop(program(&first, 7));
         drop(program(&second, 7));
         unsafe { delete_retired_multi_texture_programs(&gl, &first.retired_programs) };
-        assert!(first.retired_programs.lock().unwrap().is_empty());
-        assert_eq!(*second.retired_programs.lock().unwrap(), vec![7]);
+        assert!(first.retired_programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty());
+        assert_eq!(*second.retired_programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner), vec![7]);
         assert_eq!(
             DELETED_PROGRAMS.with(|deleted| deleted.borrow().clone()),
             vec![7]
@@ -7025,16 +7025,16 @@ mod multi_texture_program_tests {
         cache
             .programs
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert("stage".into(), program(&cache, 1));
         cache
             .programs
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert("stage".into(), program(&cache, 2));
-        assert_eq!(*cache.retired_programs.lock().unwrap(), vec![1]);
-        cache.programs.lock().unwrap().clear();
-        assert_eq!(*cache.retired_programs.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*cache.retired_programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner), vec![1]);
+        cache.programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        assert_eq!(*cache.retired_programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner), vec![1, 2]);
         unsafe { delete_retired_multi_texture_programs(&gl, &cache.retired_programs) };
         assert_eq!(
             DELETED_PROGRAMS.with(|deleted| deleted.borrow().clone()),

@@ -64,8 +64,16 @@ impl ShojiWM {
 }
 
 impl XwmHandler for ShojiWM {
-    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
-        self.xwm.as_mut().expect("xwm not initialized")
+    fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm {
+        let live = self.xwm.as_ref().is_some_and(|wm| wm.id() == xwm);
+        let wm = if live || self.disconnected_xwm.is_none() {
+            &mut self.xwm
+        } else {
+            &mut self.disconnected_xwm
+        };
+        // Smithay only asks for a WM it started, and the last one stays in
+        // `disconnected_xwm` after its X server goes.
+        wm.as_mut().expect("xwm not initialized")
     }
 
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
@@ -389,7 +397,23 @@ impl XwmHandler for ShojiWM {
         }
     }
 
-    fn disconnected(&mut self, _xwm: XwmId) {
-        self.xwm = None;
+    fn disconnected(&mut self, xwm: XwmId) {
+        // A selection transfer's fd source can outlive the X connection and still ask
+        // for this WM, and `xwm_state` has to return one, so it is kept rather than
+        // dropped. Its drop is what ended its windows, so they are closed here.
+        let windows: Vec<X11Surface> = self
+            .space
+            .elements()
+            .filter_map(|window| window.x11_surface())
+            .filter(|surface| surface.xwm_id() == Some(xwm))
+            .cloned()
+            .collect();
+        for window in windows {
+            self.unmapped_window(xwm, window.clone());
+            self.destroyed_window(xwm, window);
+        }
+        if self.xwm.as_ref().is_some_and(|wm| wm.id() == xwm) {
+            self.disconnected_xwm = self.xwm.take();
+        }
     }
 }

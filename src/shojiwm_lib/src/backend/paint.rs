@@ -104,7 +104,7 @@ fn cached_program(renderer: &mut GlesRenderer, key: &str) -> Option<GlesPixelPro
         .get::<PaintProgramCache>()?
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(key)
         .cloned()
 }
@@ -121,7 +121,7 @@ fn store_program(renderer: &mut GlesRenderer, key: String, program: GlesPixelPro
         .expect("paint program cache was just inserted")
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(key, program);
 }
 
@@ -146,7 +146,11 @@ fn program_for(
                     .user_data()
                     .get::<PaintProgramCache>()
             {
-                cache.0.lock().unwrap().remove(&key);
+                cache
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
             }
             if let Some(program) = cached_program(renderer, &key) {
                 return Ok(program);
