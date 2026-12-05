@@ -1559,6 +1559,7 @@ pub fn init_winit(
                         timescope::scope!("winit hyprland toplevel export");
                         crate::backend::image_copy_capture_render::process_hyprland_toplevel_exports(
                             &mut state.hyprland_toplevel_export_state,
+                            &state.loop_handle,
                             &state.space,
                             backend.renderer(),
                             None,
@@ -1572,6 +1573,7 @@ pub fn init_winit(
                         let renderer = backend.renderer();
                         crate::backend::image_copy_capture_render::process_image_copy_capture_for_toplevels(
                             &mut state.image_copy_capture_pending,
+                            &state.loop_handle,
                             &state.space,
                             renderer,
                             None,
@@ -1580,6 +1582,7 @@ pub fn init_winit(
                         );
                         crate::backend::image_copy_capture_render::process_image_copy_capture_for_output(
                             &mut state.image_copy_capture_pending,
+                            &state.loop_handle,
                             renderer,
                             &output,
                             &capture_elements,

@@ -10,15 +10,16 @@
 use std::ptr;
 use std::time::Duration;
 
+use super::screencopy_render::{finish_read_backs_in, read_back_later, render_and_download};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::{AsRenderElements, RenderElement};
-use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::{ExportMem, ImportAll, ImportMem};
+use smithay::backend::renderer::gles::{GlesMapping, GlesRenderer};
+use smithay::backend::renderer::{ImportAll, ImportMem};
 use smithay::desktop::{Space, Window};
-use super::screencopy_render::render_and_download;
 use smithay::output::{Output, WeakOutput};
+use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::render_elements;
@@ -28,6 +29,8 @@ use smithay::wayland::image_copy_capture::{
     BufferConstraints, CaptureFailureReason, Frame, SessionRef,
 };
 use smithay::wayland::shm;
+
+use crate::state::ShojiWM;
 
 use crate::drawing::PointerRenderElement;
 use crate::protocols::hyprland_toplevel_export::{
@@ -99,6 +102,7 @@ pub fn fail_pending_output_capture(
 /// or render failure).
 pub fn process_image_copy_capture_for_output<E: RenderElement<GlesRenderer>>(
     pending: &mut Vec<PendingCapture>,
+    loop_handle: &LoopHandle<'static, ShojiWM>,
     renderer: &mut GlesRenderer,
     output: &Output,
     content_elements: &[E],
@@ -130,13 +134,23 @@ pub fn process_image_copy_capture_for_output<E: RenderElement<GlesRenderer>>(
             content_elements.iter().collect()
         };
         match render_frame_for_output(renderer, output, &composed_refs, &frame) {
-            Ok(()) => {
-                // The buffer is rendered upright at the transformed (logical
-                // orientation) size — see render_frame_for_output — so the
-                // content carries no residual transform for the client to
-                // undo. Reporting the output's transform here would make
-                // transform-aware clients rotate an already-upright image.
-                frame.success(Transform::Normal, None, presented);
+            Ok((mapping, size)) => {
+                let output_name = output.name();
+                let buffer = frame.buffer();
+                read_back_later(renderer, loop_handle, mapping, move |pixels| {
+                    match write_to_shm(&buffer, size, pixels) {
+                        // The buffer is rendered upright at the transformed (logical
+                        // orientation) size — see render_frame_for_output — so the
+                        // content carries no residual transform for the client to
+                        // undo. Reporting the output's transform here would make
+                        // transform-aware clients rotate an already-upright image.
+                        Ok(()) => frame.success(Transform::Normal, None, presented),
+                        Err(err) => {
+                            tracing::warn!(output = %output_name, "image-copy-capture read back failed: {err}");
+                            frame.fail(CaptureFailureReason::Unknown);
+                        }
+                    }
+                });
             }
             Err(err) => {
                 tracing::warn!(output = %output.name(), "image-copy-capture render failed: {err}");
@@ -158,12 +172,14 @@ pub fn process_image_copy_capture_for_output<E: RenderElement<GlesRenderer>>(
 /// cannot import.
 pub fn process_image_copy_capture_for_toplevels(
     pending: &mut Vec<PendingCapture>,
+    loop_handle: &LoopHandle<'static, ShojiWM>,
     space: &Space<Window>,
     renderer: &mut GlesRenderer,
     output: Option<&smithay::output::Output>,
     cursor_pointer_elements: &[PointerRenderElement<GlesRenderer>],
     presented: Duration,
 ) {
+    finish_read_backs_in(renderer);
     let mut i = 0;
     while i < pending.len() {
         let served_elsewhere = match &pending[i].target {
@@ -247,8 +263,20 @@ pub fn process_image_copy_capture_for_toplevels(
                 &[]
             },
         ) {
-            Ok(()) => {
-                frame.success(Transform::Normal, None, presented);
+            Ok((mapping, size)) => {
+                let buffer = frame.buffer();
+                read_back_later(
+                    renderer,
+                    loop_handle,
+                    mapping,
+                    move |pixels| match write_to_shm(&buffer, size, pixels) {
+                        Ok(()) => frame.success(Transform::Normal, None, presented),
+                        Err(err) => {
+                            tracing::warn!("toplevel image-copy-capture read back failed: {err}");
+                            frame.fail(CaptureFailureReason::Unknown);
+                        }
+                    },
+                );
             }
             Err(err) => {
                 tracing::warn!("toplevel image-copy-capture render failed: {err}");
@@ -299,7 +327,7 @@ fn render_frame_for_toplevel(
     handle: &ForeignToplevelHandle,
     frame: &Frame,
     cursor_pointer_elements: &[PointerRenderElement<GlesRenderer>],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(GlesMapping, Size<i32, Physical>), Box<dyn std::error::Error>> {
     let window = space
         .elements()
         .find(|w| {
@@ -312,7 +340,8 @@ fn render_frame_for_toplevel(
     let (elements, size, scale) =
         toplevel_capture_scene(renderer, space, &window, cursor_pointer_elements)?;
     let buffer = frame.buffer();
-    render_to_shm(renderer, &buffer, size, scale, Transform::Normal, &elements)
+    let mapping = render_to_shm(renderer, &buffer, size, scale, Transform::Normal, &elements)?;
+    Ok((mapping, size))
 }
 
 /// The scene of one window for a toplevel capture: its surface tree and
@@ -407,7 +436,7 @@ fn render_frame_for_output<E: RenderElement<GlesRenderer>>(
     output: &Output,
     elements: &[&E],
     frame: &Frame,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(GlesMapping, Size<i32, Physical>), Box<dyn std::error::Error>> {
     let mode = output.current_mode().ok_or("output has no current mode")?;
     let transform = output.current_transform();
     // The session advertises the buffer at the transformed (logical
@@ -425,14 +454,15 @@ fn render_frame_for_output<E: RenderElement<GlesRenderer>>(
         .map(|element| RelocateRenderElement::from_element(*element, (0, 0), Relocate::Relative))
         .collect();
     let buffer = frame.buffer();
-    render_to_shm(
+    let mapping = render_to_shm(
         renderer,
         &buffer,
         size,
         scale,
         Transform::Normal,
         &relocated_elements,
-    )
+    )?;
+    Ok((mapping, size))
 }
 
 pub(crate) fn render_to_shm(
@@ -442,38 +472,61 @@ pub(crate) fn render_to_shm(
     scale: Scale<f64>,
     transform: Transform,
     elements: &[impl RenderElement<GlesRenderer>],
+) -> Result<GlesMapping, Box<dyn std::error::Error>> {
+    if !shm::with_buffer_contents(buffer, |_, pool_len, buffer_data| {
+        shm_layout(pool_len, &buffer_data, size).is_some()
+    })? {
+        return Err("invalid shm buffer format/size".into());
+    }
+    render_and_download(renderer, size, scale, transform, Fourcc::Xrgb8888, elements)
+}
+
+/// `(offset, stride)` of an Xrgb8888 buffer of `size` that fits in its pool. Rows may be
+/// padded (Quickshell aligns the stride to 256 bytes).
+fn shm_layout(
+    pool_len: usize,
+    buffer_data: &shm::BufferData,
+    size: Size<i32, Physical>,
+) -> Option<(usize, usize)> {
+    let row_len = size.w as usize * 4;
+    let stride = buffer_data.stride.max(0) as usize;
+    let offset = buffer_data.offset.max(0) as usize;
+    let height = size.h as usize;
+    (buffer_data.format == wl_shm::Format::Xrgb8888
+        && buffer_data.width == size.w
+        && buffer_data.height == size.h
+        && stride >= row_len
+        && height > 0
+        && offset + stride * (height - 1) + row_len <= pool_len)
+        .then_some((offset, stride))
+}
+
+/// Copies a read back frame of `size` into `buffer`, `pool` being the start of its whole
+/// wl_shm_pool.
+pub(crate) fn write_to_shm(
+    buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    size: Size<i32, Physical>,
+    pixels: Option<&[u8]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let pixels = pixels.ok_or("the read back could not be mapped")?;
     shm::with_buffer_contents_mut(buffer, |pool, pool_len, buffer_data| {
-        // `pool` is the start of the whole wl_shm_pool; the buffer begins at
-        // its offset. Rows may be padded (Quickshell aligns the stride to 256
-        // bytes), so copy row by row unless they are packed.
+        let (offset, stride) =
+            shm_layout(pool_len, &buffer_data, size).ok_or("invalid shm buffer format/size")?;
         let row_len = size.w as usize * 4;
-        let stride = buffer_data.stride.max(0) as usize;
-        let offset = buffer_data.offset.max(0) as usize;
         let height = size.h as usize;
-        if !(buffer_data.format == wl_shm::Format::Xrgb8888
-            && buffer_data.width == size.w
-            && buffer_data.height == size.h
-            && stride >= row_len
-            && height > 0
-            && offset + stride * (height - 1) + row_len <= pool_len)
-        {
-            return Err::<(), Box<dyn std::error::Error>>("invalid shm buffer format/size".into());
-        }
-        let mapping =
-            render_and_download(renderer, size, scale, transform, Fourcc::Xrgb8888, elements)?;
-        let bytes = renderer.map_texture(&mapping)?;
-        if bytes.len() < row_len * height {
-            return Err("downloaded frame is smaller than the buffer".into());
+        if pixels.len() < row_len * height {
+            return Err::<(), Box<dyn std::error::Error>>(
+                "downloaded frame is smaller than the buffer".into(),
+            );
         }
         unsafe {
             let dst = pool.add(offset);
             if stride == row_len {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), dst, row_len * height);
+                ptr::copy_nonoverlapping(pixels.as_ptr(), dst, row_len * height);
             } else {
                 for row in 0..height {
                     ptr::copy_nonoverlapping(
-                        bytes.as_ptr().add(row * row_len),
+                        pixels.as_ptr().add(row * row_len),
                         dst.add(row * stride),
                         row_len,
                     );
@@ -481,10 +534,8 @@ pub(crate) fn render_to_shm(
             }
         }
         Ok(())
-    })??;
-    Ok(())
+    })?
 }
-
 
 /// Render queued `hyprland_toplevel_export` copies.
 ///
@@ -495,6 +546,7 @@ pub(crate) fn render_to_shm(
 /// than failing the copy: Quickshell stops a preview for good on `failed`.
 pub fn process_hyprland_toplevel_exports(
     state: &mut HyprlandToplevelExportState,
+    loop_handle: &LoopHandle<'static, ShojiWM>,
     space: &Space<Window>,
     renderer: &mut GlesRenderer,
     output: Option<&smithay::output::Output>,
@@ -557,7 +609,7 @@ pub fn process_hyprland_toplevel_exports(
             continue;
         }
 
-        if let Err(err) = render_to_shm(
+        let mapping = match render_to_shm(
             renderer,
             &entry.buffer,
             size,
@@ -565,31 +617,41 @@ pub fn process_hyprland_toplevel_exports(
             Transform::Normal,
             &elements,
         ) {
-            tracing::warn!("hyprland toplevel export render failed: {err}");
-            entry.frame.failed();
-            continue;
-        }
-        entry.frame.flags(HyprlandExportFlags::empty());
-        if !entry.ignore_damage {
-            for rect in damage {
-                let rect = rect
-                    .intersection(Rectangle::from_size(size))
-                    .unwrap_or_default();
-                if rect.is_empty() {
-                    continue;
-                }
-                entry.frame.damage(
-                    rect.loc.x as u32,
-                    rect.loc.y as u32,
-                    rect.size.w as u32,
-                    rect.size.h as u32,
-                );
+            Ok(mapping) => mapping,
+            Err(err) => {
+                tracing::warn!("hyprland toplevel export render failed: {err}");
+                entry.frame.failed();
+                continue;
             }
-        }
-        let secs = presented.as_secs();
-        entry
-            .frame
-            .ready((secs >> 32) as u32, secs as u32, presented.subsec_nanos());
+        };
+        read_back_later(renderer, loop_handle, mapping, move |pixels| {
+            if let Err(err) = write_to_shm(&entry.buffer, size, pixels) {
+                tracing::warn!("hyprland toplevel export read back failed: {err}");
+                entry.frame.failed();
+                return;
+            }
+            entry.frame.flags(HyprlandExportFlags::empty());
+            if !entry.ignore_damage {
+                for rect in damage {
+                    let rect = rect
+                        .intersection(Rectangle::from_size(size))
+                        .unwrap_or_default();
+                    if rect.is_empty() {
+                        continue;
+                    }
+                    entry.frame.damage(
+                        rect.loc.x as u32,
+                        rect.loc.y as u32,
+                        rect.size.w as u32,
+                        rect.size.h as u32,
+                    );
+                }
+            }
+            let secs = presented.as_secs();
+            entry
+                .frame
+                .ready((secs >> 32) as u32, secs as u32, presented.subsec_nanos());
+        });
     }
     state.pending = waiting;
 }

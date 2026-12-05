@@ -6751,6 +6751,7 @@ fn render_surface_frame(
             screencopy_state,
             image_copy_capture_pending,
             hyprland_toplevel_export_state,
+            loop_handle: capture_loop,
             fps_counter,
             text_rasterizer,
             config_error_report,
@@ -7251,6 +7252,7 @@ fn render_surface_frame(
             timescope::scope!("tty toplevel image capture");
             crate::backend::image_copy_capture_render::process_image_copy_capture_for_toplevels(
                 image_copy_capture_pending,
+                capture_loop,
                 space,
                 &mut *renderer,
                 Some(&output),
@@ -7259,6 +7261,7 @@ fn render_surface_frame(
             );
             crate::backend::image_copy_capture_render::process_hyprland_toplevel_exports(
                 hyprland_toplevel_export_state,
+                capture_loop,
                 space,
                 &mut *renderer,
                 Some(&output),
@@ -7347,7 +7350,7 @@ fn render_surface_frame(
             timescope::scope!("tty screencopy output");
             crate::backend::screencopy_render::process_screencopy_queue_for_output(
                 screencopy_state,
-                loop_handle,
+                capture_loop,
                 &mut *renderer,
                 &output,
                 capture_content_for_output,
@@ -7361,6 +7364,7 @@ fn render_surface_frame(
             timescope::scope!("tty output image capture");
             crate::backend::image_copy_capture_render::process_image_copy_capture_for_output(
                 image_copy_capture_pending,
+                capture_loop,
                 &mut *renderer,
                 &output,
                 capture_content_for_output,

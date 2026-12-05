@@ -8,14 +8,18 @@ use std::ptr;
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::RenderElement;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::gles::{GlesMapping, GlesRenderer, GlesTexture};
 use smithay::backend::renderer::sync::SyncPoint;
-use smithay::backend::renderer::{Bind, Color32F, ExportMem, Offscreen};
+use smithay::backend::renderer::{Bind, Color32F, ContextId, ExportMem, Offscreen, Renderer};
 use smithay::output::Output;
-use smithay::reexports::calloop::LoopHandle;
+use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::utils::{Physical, Rectangle, Scale, Size, Transform};
 use smithay::wayland::shm;
 
@@ -39,7 +43,7 @@ use crate::state::ShojiWM;
 /// normal render path always includes the cursor.
 pub fn process_screencopy_queue_for_output<E: RenderElement<GlesRenderer>>(
     screencopy_state: &mut ScreencopyManagerState,
-    loop_handle: &LoopHandle<'_, ShojiWM>,
+    loop_handle: &LoopHandle<'static, ShojiWM>,
     renderer: &mut GlesRenderer,
     output: &Output,
     content_elements: &[E],
@@ -47,6 +51,7 @@ pub fn process_screencopy_queue_for_output<E: RenderElement<GlesRenderer>>(
     present_at: Option<std::time::Duration>,
 ) {
     timescope::scope!("screencopy queue output");
+    finish_read_backs_in(renderer);
     let profile = crate::env_flag!("SHOJI_SCREENCOPY_PROFILE");
     let entry_at = std::time::Instant::now();
     let mut processed = 0usize;
@@ -97,6 +102,7 @@ pub fn process_screencopy_queue_for_output<E: RenderElement<GlesRenderer>>(
                 ScreencopyBuffer::Dmabuf(_) => "dmabuf",
                 ScreencopyBuffer::Shm(_) => "shm",
             };
+            let buffer_size = front.buffer_size();
             let render_started_at = std::time::Instant::now();
             // Compose a per-frame element list by reference (render elements
             // aren't Clone-able as a whole). Cursor is included only when the
@@ -116,7 +122,7 @@ pub fn process_screencopy_queue_for_output<E: RenderElement<GlesRenderer>>(
             let render_elapsed = render_started_at.elapsed();
 
             match render_result {
-                Ok((sync, damages)) => match damages {
+                Ok((rendered, damages)) => match damages {
                     Some(damages) => {
                         if with_damage {
                             let transform = output.current_transform();
@@ -133,10 +139,33 @@ pub fn process_screencopy_queue_for_output<E: RenderElement<GlesRenderer>>(
                                 .collect::<Vec<_>>();
                             front.damage(damages.into_iter());
                         }
-                        let has_sync = sync.is_some();
+                        let has_sync = matches!(rendered, Some(Rendered::Dmabuf(_)));
                         let screencopy = queue.pop();
                         let ready_at = if pipelined { present_at } else { None };
-                        screencopy.submit_after_sync(false, sync, ready_at, loop_handle);
+                        match rendered {
+                            Some(Rendered::Shm(buffer, mapping)) => {
+                                let handle = loop_handle.clone();
+                                read_back_later(renderer, loop_handle, mapping, move |bytes| {
+                                    // Dropping the copy unsent tells the client it failed.
+                                    match write_shm(&buffer, buffer_size, bytes) {
+                                        Ok(()) => screencopy
+                                            .submit_after_sync(false, None, ready_at, &handle),
+                                        Err(err) => {
+                                            tracing::warn!("screencopy read back failed: {err}")
+                                        }
+                                    }
+                                });
+                            }
+                            Some(Rendered::Dmabuf(sync)) => screencopy.submit_after_sync(
+                                false,
+                                Some(sync),
+                                ready_at,
+                                loop_handle,
+                            ),
+                            None => {
+                                screencopy.submit_after_sync(false, None, ready_at, loop_handle)
+                            }
+                        }
                         if ShojiWM::motion_trace_enabled() {
                             let now = std::time::Duration::from(
                                 smithay::utils::Clock::<smithay::utils::Monotonic>::new().now(),
@@ -203,9 +232,16 @@ pub fn process_screencopy_queue_for_output<E: RenderElement<GlesRenderer>>(
     }
 }
 
-/// `(sync point, damage regions)` produced by a screencopy render pass.
+/// What a screencopy render pass left to finish: a DMA-BUF the GPU is still drawing into, or
+/// an SHM buffer whose pixels are still being read back.
+enum Rendered {
+    Dmabuf(SyncPoint),
+    Shm(WlBuffer, GlesMapping),
+}
+
+/// `(what is left to finish, damage regions)` produced by a screencopy render pass.
 type ScreencopyRenderResult =
-    Result<(Option<SyncPoint>, Option<Vec<Rectangle<i32, Physical>>>), Box<dyn std::error::Error>>;
+    Result<(Option<Rendered>, Option<Vec<Rectangle<i32, Physical>>>), Box<dyn std::error::Error>>;
 
 fn render_for_screencopy<E: RenderElement<GlesRenderer>>(
     renderer: &mut GlesRenderer,
@@ -254,19 +290,17 @@ fn render_for_screencopy<E: RenderElement<GlesRenderer>>(
         return Ok((None, None));
     }
 
-    let sync = match screencopy.buffer() {
-        ScreencopyBuffer::Dmabuf(dmabuf) => {
-            let sync = render_to_dmabuf(
-                renderer,
-                dmabuf.clone(),
-                size,
-                scale,
-                transform,
-                &relocated_elements,
-            )?;
-            Some(sync)
-        }
-        ScreencopyBuffer::Shm(wl_buffer) => {
+    let rendered = match screencopy.buffer() {
+        ScreencopyBuffer::Dmabuf(dmabuf) => Rendered::Dmabuf(render_to_dmabuf(
+            renderer,
+            dmabuf.clone(),
+            size,
+            scale,
+            transform,
+            &relocated_elements,
+        )?),
+        ScreencopyBuffer::Shm(wl_buffer) => Rendered::Shm(
+            wl_buffer.clone(),
             render_to_shm(
                 renderer,
                 wl_buffer,
@@ -274,12 +308,11 @@ fn render_for_screencopy<E: RenderElement<GlesRenderer>>(
                 scale,
                 transform,
                 &relocated_elements,
-            )?;
-            None
-        }
+            )?,
+        ),
     };
 
-    Ok((sync, damages))
+    Ok((Some(rendered), damages))
 }
 
 fn render_to_dmabuf(
@@ -318,26 +351,156 @@ fn render_to_dmabuf(
 
 fn render_to_shm(
     renderer: &mut GlesRenderer,
-    buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    buffer: &WlBuffer,
     size: Size<i32, Physical>,
     scale: Scale<f64>,
     transform: Transform,
     elements: &[impl RenderElement<GlesRenderer>],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<GlesMapping, Box<dyn std::error::Error>> {
     timescope::scope!("screencopy render_to_shm");
-    shm::with_buffer_contents_mut(buffer, |shm_buffer, pool_len, buffer_data| {
-        let Some(buffer_range) = screencopy_shm_buffer_range(pool_len, buffer_data, size) else {
-            return Err::<(), Box<dyn std::error::Error>>("invalid shm buffer format/size".into());
-        };
-        let mapping =
-            render_and_download(renderer, size, scale, transform, Fourcc::Xrgb8888, elements)?;
-        let bytes = renderer.map_texture(&mapping)?;
-        unsafe {
-            copy_frame_to_shm(shm_buffer, pool_len, buffer_range, bytes)?;
-        }
-        Ok(())
-    })??;
-    Ok(())
+    let fits = shm::with_buffer_contents(buffer, |_, pool_len, buffer_data| {
+        screencopy_shm_buffer_range(pool_len, buffer_data, size).is_some()
+    })?;
+    if !fits {
+        return Err("invalid shm buffer format/size".into());
+    }
+    render_and_download(renderer, size, scale, transform, Fourcc::Xrgb8888, elements)
+}
+
+fn write_shm(
+    buffer: &WlBuffer,
+    size: Size<i32, Physical>,
+    frame: Option<&[u8]>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let frame = frame.ok_or("the read back could not be mapped")?;
+    shm::with_buffer_contents_mut(buffer, |pool, pool_len, buffer_data| {
+        let buffer_range = screencopy_shm_buffer_range(pool_len, buffer_data, size)
+            .ok_or("invalid shm buffer format/size")?;
+        unsafe { copy_frame_to_shm(pool, pool_len, buffer_range, frame) }
+    })?
+}
+
+/// A capture's pixels on their way back from the GPU. Mapping them straight after the draw
+/// blocked the compositor until the GPU caught up, which on NVIDIA held every output still
+/// for up to a second at a time while a screen share or window thumbnails ran.
+struct ReadBack {
+    context: ContextId<GlesTexture>,
+    mapping: GlesMapping,
+    written: SyncPoint,
+    deliver: Box<dyn FnOnce(Option<&[u8]>)>,
+}
+
+thread_local! {
+    static READ_BACKS: std::cell::RefCell<Vec<ReadBack>> = std::cell::RefCell::default();
+}
+
+/// Hands `mapping`'s pixels to `deliver` from the event loop once the GPU has written them,
+/// `None` when they cannot be mapped.
+pub(crate) fn read_back_later(
+    renderer: &mut GlesRenderer,
+    loop_handle: &LoopHandle<'static, ShojiWM>,
+    mapping: GlesMapping,
+    deliver: impl FnOnce(Option<&[u8]>) + 'static,
+) {
+    let fd = queue_read_back(renderer, mapping, deliver);
+    let watched = fd.is_some_and(|fd| {
+        loop_handle
+            .insert_source(
+                Generic::new(fd, Interest::READ, Mode::OneShot),
+                |_, _, state| {
+                    finish_read_backs(state);
+                    Ok(PostAction::Remove)
+                },
+            )
+            .is_ok()
+    });
+    if !watched {
+        let _ = loop_handle.insert_source(Timer::immediate(), |_, _, state| {
+            finish_read_backs(state);
+            if READ_BACKS.with(|read_backs| read_backs.borrow().is_empty()) {
+                TimeoutAction::Drop
+            } else {
+                TimeoutAction::ToDuration(std::time::Duration::from_millis(1))
+            }
+        });
+    }
+}
+
+/// Queues the read back behind a fence and returns the fence's fd, readable once the GPU is
+/// done, when the driver can export one.
+fn queue_read_back(
+    renderer: &mut GlesRenderer,
+    mapping: GlesMapping,
+    deliver: impl FnOnce(Option<&[u8]>) + 'static,
+) -> Option<std::os::fd::OwnedFd> {
+    let display = renderer.egl_context().display().clone();
+    let written = renderer
+        .with_context(|gl| {
+            let fence = EGLFence::create(&display).ok();
+            // The fence's fd only signals once the commands before it are submitted.
+            unsafe { gl.Flush() };
+            fence
+        })
+        .ok()
+        .flatten()
+        .map(SyncPoint::from)
+        .unwrap_or_else(SyncPoint::signaled);
+    let fd = written.export();
+    READ_BACKS.with(|read_backs| {
+        read_backs.borrow_mut().push(ReadBack {
+            context: renderer.context_id(),
+            mapping,
+            written,
+            deliver: Box::new(deliver),
+        })
+    });
+    fd
+}
+
+/// Delivers every read back the GPU has finished, on the renderers of the tty's GPUs. A read
+/// back from a renderer that is gone is delivered as failed.
+fn finish_read_backs(state: &mut ShojiWM) {
+    if state.tty_backends.is_empty() {
+        return;
+    }
+    for backend in state.tty_backends.values_mut() {
+        finish_read_backs_in(&mut backend.renderer);
+    }
+    let live: Vec<_> = state
+        .tty_backends
+        .values()
+        .map(|backend| backend.renderer.context_id())
+        .collect();
+    let orphaned = READ_BACKS.with(|read_backs| {
+        let mut read_backs = read_backs.borrow_mut();
+        let (orphaned, kept) = std::mem::take(&mut *read_backs)
+            .into_iter()
+            .partition::<Vec<_>, _>(|read_back| !live.contains(&read_back.context));
+        *read_backs = kept;
+        orphaned
+    });
+    for read_back in orphaned {
+        (read_back.deliver)(None);
+    }
+}
+
+/// Delivers the read backs `renderer` started that the GPU has finished.
+pub(crate) fn finish_read_backs_in(renderer: &mut GlesRenderer) {
+    let context = renderer.context_id();
+    let finished = READ_BACKS.with(|read_backs| {
+        let mut read_backs = read_backs.borrow_mut();
+        let (finished, waiting) = std::mem::take(&mut *read_backs)
+            .into_iter()
+            .partition::<Vec<_>, _>(|read_back| {
+                read_back.context == context && read_back.written.is_reached()
+            });
+        *read_backs = waiting;
+        finished
+    });
+    for read_back in finished {
+        let pixels = renderer.map_texture(&read_back.mapping).ok();
+        (read_back.deliver)(pixels);
+    }
 }
 
 unsafe fn copy_frame_to_shm(
@@ -362,6 +525,77 @@ unsafe fn copy_frame_to_shm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_back_delivers_what_was_drawn_once_the_gpu_is_done() {
+        use smithay::backend::egl::{EGLContext, EGLDisplay};
+        use smithay::backend::renderer::{Frame, Renderer};
+        let mut tested = 0;
+        for node in ["/dev/dri/renderD128", "/dev/dri/renderD129"] {
+            let Some(mut renderer) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(node)
+                .ok()
+                .and_then(|fd| smithay::backend::allocator::gbm::GbmDevice::new(fd).ok())
+                .and_then(|gbm| unsafe { EGLDisplay::new(gbm).ok() })
+                .and_then(|egl| EGLContext::new(&egl).ok())
+                .and_then(|ctx| unsafe { GlesRenderer::new(ctx).ok() })
+            else {
+                continue;
+            };
+            let size = Size::<i32, smithay::utils::Buffer>::from((64, 32));
+            let mut texture = capture_texture(&mut renderer, Fourcc::Xrgb8888, size).unwrap();
+            let mapping = {
+                let mut target = renderer.bind(&mut texture).unwrap();
+                let physical = Size::<i32, Physical>::from((64, 32));
+                let mut frame = renderer
+                    .render(&mut target, physical, Transform::Normal)
+                    .unwrap();
+                frame
+                    .clear(
+                        Color32F::new(1.0, 0.0, 0.0, 1.0),
+                        &[Rectangle::from_size(physical)],
+                    )
+                    .unwrap();
+                let _ = frame.finish().unwrap();
+                drop(target);
+                let target = renderer.bind(&mut texture).unwrap();
+                renderer
+                    .copy_framebuffer(&target, Rectangle::from_size(size), Fourcc::Xrgb8888)
+                    .unwrap()
+            };
+            let got = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<Vec<u8>>>));
+            let sink = got.clone();
+            let fd = queue_read_back(&mut renderer, mapping, move |pixels| {
+                *sink.borrow_mut() = Some(pixels.map(<[u8]>::to_vec));
+            });
+            assert!(
+                got.borrow().is_none(),
+                "{node}: delivered before the event loop ran"
+            );
+            eprintln!("{node}: fence fd exported: {}", fd.is_some());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while got.borrow().is_none() && std::time::Instant::now() < deadline {
+                finish_read_backs_in(&mut renderer);
+            }
+            let pixels = got
+                .borrow_mut()
+                .take()
+                .flatten()
+                .expect("read back delivered");
+            assert_eq!(pixels.len(), 64 * 32 * 4, "{node}");
+            assert!(
+                pixels.chunks(4).all(|px| px[..3] == [0, 0, 255]),
+                "{node}: not the red that was drawn: {:?}",
+                &pixels[..8]
+            );
+            tested += 1;
+        }
+        if tested == 0 {
+            eprintln!("no GPU render node; skipped");
+        }
+    }
 
     #[test]
     fn shm_copy_leaves_bytes_outside_buffer_untouched() {
@@ -465,7 +699,8 @@ fn capture_texture(
     let now = std::time::Instant::now();
     let kept = CAPTURE_TEXTURES.with(|textures| {
         let mut textures = textures.borrow_mut();
-        textures.retain(|k, (_, used)| *k == key || now.duration_since(*used) < CAPTURE_TEXTURE_IDLE);
+        textures
+            .retain(|k, (_, used)| *k == key || now.duration_since(*used) < CAPTURE_TEXTURE_IDLE);
         textures.get_mut(&key).map(|(texture, used)| {
             *used = now;
             texture.clone()
