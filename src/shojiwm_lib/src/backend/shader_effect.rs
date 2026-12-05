@@ -293,6 +293,8 @@ thread_local! {
     /// GL contexts on different GPUs share no names, so there is one FBO and one timing query
     /// pool per context, keyed by the EGL context current at the call.
     static BLUR_SCRATCH_FBO: RefCell<HashMap<usize, u32>> = RefCell::new(HashMap::new());
+    /// The read side of a blit between two textures, beside `BLUR_SCRATCH_FBO` as its draw side.
+    static SCRATCH_READ_FBO: RefCell<HashMap<usize, u32>> = RefCell::new(HashMap::new());
     static GPU_TIMING_STATE: RefCell<HashMap<usize, GpuTimingState>> =
         RefCell::new(HashMap::new());
     static SHARED_EFFECT_PIPELINE_CACHES: RefCell<SharedEffectPipelineCaches> =
@@ -1068,6 +1070,22 @@ fn framebuffer_backdrop_element(
 pub(crate) unsafe fn ensure_blur_scratch_fbo(gl: &smithay::backend::renderer::gles::ffi::Gles2) -> u32 {
     let context = current_egl_context();
     BLUR_SCRATCH_FBO.with(|fbos| {
+        *fbos.borrow_mut().entry(context).or_insert_with(|| {
+            let mut fbo = 0;
+            unsafe { gl.GenFramebuffers(1, &mut fbo as *mut _) };
+            fbo
+        })
+    })
+}
+
+/// [`ensure_blur_scratch_fbo`]'s twin for the source of a blit.
+///
+/// # Safety
+/// The caller guarantees they hold a current GL context for the calling
+/// thread.
+unsafe fn ensure_scratch_read_fbo(gl: &smithay::backend::renderer::gles::ffi::Gles2) -> u32 {
+    let context = current_egl_context();
+    SCRATCH_READ_FBO.with(|fbos| {
         *fbos.borrow_mut().entry(context).or_insert_with(|| {
             let mut fbo = 0;
             unsafe { gl.GenFramebuffers(1, &mut fbo as *mut _) };
@@ -5829,9 +5847,14 @@ fn align_effect_input_texture(
         return Ok(texture);
     }
 
-    // Pooled: NVIDIA's driver spins in glDeleteTextures until the GPU is done with a texture,
-    // so a fresh one per frame stalled the compositor's thread for tens of milliseconds.
-    let mut target = effect_pipeline_target(renderer, canvas_size, cache)?;
+    let target = effect_pipeline_target(renderer, canvas_size, cache)?;
+    if texture_size == content_rect.size {
+        blit_effect_input(renderer, &texture, &target, canvas_size, content_rect.loc)?;
+        return Ok(target);
+    }
+    // A content rect of another size: the element draws the texture 1:1 and stretches its edge
+    // pixels over the rest, which a blit does not reproduce.
+    let mut target = target;
     let element = TextureRenderElement::from_static_texture(
         Id::new(),
         renderer.context_id(),
@@ -5858,6 +5881,66 @@ fn align_effect_input_texture(
         .map_err(|_| GlesError::FramebufferBindingError)?;
     drop(framebuffer);
     Ok(target)
+}
+
+/// Copies `texture` onto a cleared `target` at `at`, through the scratch FBOs: on NVIDIA an FBO
+/// or texture made for one frame and freed the next spun in glDelete* until the GPU let go of
+/// it, holding the compositor's thread for milliseconds per effect, every frame of an animation.
+fn blit_effect_input(
+    renderer: &mut GlesRenderer,
+    texture: &GlesTexture,
+    target: &GlesTexture,
+    canvas_size: (i32, i32),
+    at: Point<i32, Buffer>,
+) -> Result<(), ShaderEffectError> {
+    let size = texture.size();
+    // Buffer row 0 is GL row 0 in these textures, so rows map as they are, flipped only for a
+    // y-inverted source.
+    let (source_y0, source_y1) = match texture.is_y_inverted() {
+        true => (size.h, 0),
+        false => (0, size.h),
+    };
+    renderer.with_context(|gl| unsafe {
+        let (mut prev_draw, mut prev_read) = (0i32, 0i32);
+        gl.GetIntegerv(ffi::DRAW_FRAMEBUFFER_BINDING, &mut prev_draw as *mut _);
+        gl.GetIntegerv(ffi::READ_FRAMEBUFFER_BINDING, &mut prev_read as *mut _);
+        gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, ensure_blur_scratch_fbo(gl));
+        gl.FramebufferTexture2D(
+            ffi::DRAW_FRAMEBUFFER,
+            ffi::COLOR_ATTACHMENT0,
+            ffi::TEXTURE_2D,
+            target.tex_id(),
+            0,
+        );
+        gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, ensure_scratch_read_fbo(gl));
+        gl.FramebufferTexture2D(
+            ffi::READ_FRAMEBUFFER,
+            ffi::COLOR_ATTACHMENT0,
+            ffi::TEXTURE_2D,
+            texture.tex_id(),
+            0,
+        );
+        gl.Disable(ffi::SCISSOR_TEST);
+        gl.Viewport(0, 0, canvas_size.0, canvas_size.1);
+        gl.ClearColor(0.0, 0.0, 0.0, 0.0);
+        gl.Clear(ffi::COLOR_BUFFER_BIT);
+        gl.BlitFramebuffer(
+            0,
+            source_y0,
+            size.w,
+            source_y1,
+            at.x,
+            at.y,
+            at.x + size.w,
+            at.y + size.h,
+            ffi::COLOR_BUFFER_BIT,
+            ffi::NEAREST,
+        );
+        gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, prev_read as u32);
+        gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, prev_draw as u32);
+        gl.Enable(ffi::SCISSOR_TEST);
+    })?;
+    Ok(())
 }
 
 fn requested_effect_output_size(
@@ -7548,6 +7631,72 @@ mod frame_rect_tests {
         assert_eq!(pixel(22, 20).1, 0, "left of the clip (x < 25)");
         assert_eq!(pixel(50, 20).1, 255, "inside the clip");
         assert_eq!(pixel(10, 20), (0, 0), "outside the frame");
+    }
+
+    /// The blit that places an effect input on its canvas draws what a texture element rendered
+    /// through an `OutputDamageTracker` drew there, the same way up.
+    #[test]
+    fn aligned_effect_input_matches_a_rendered_element() {
+        let Some(mut renderer) = try_renderer() else {
+            eprintln!("skipping: no render node");
+            return;
+        };
+        // Top rows red, bottom rows blue, left column green.
+        let (w, h) = (4, 4);
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                rgba.extend_from_slice(match (x, y) {
+                    (0, _) => &[0, 255, 0, 255],
+                    (_, 0..2) => &[255, 0, 0, 255],
+                    _ => &[0, 0, 255, 255],
+                });
+            }
+        }
+        let source = renderer
+            .import_memory(&rgba, Fourcc::Abgr8888, (w, h).into(), false)
+            .unwrap();
+        let canvas = (12, 10);
+        let read = |renderer: &mut GlesRenderer, texture: &GlesTexture| {
+            let mapping = renderer
+                .copy_texture(texture, Rectangle::from_size(canvas.into()), Fourcc::Abgr8888)
+                .unwrap();
+            renderer.map_texture(&mapping).unwrap().to_vec()
+        };
+        // Placed as is (the blit), then in a content rect of another size (the element draw).
+        for content in [
+            Rectangle::new((3, 2).into(), (4, 4).into()),
+            Rectangle::new((1, 1).into(), (8, 8).into()),
+        ] {
+            let aligned =
+                align_effect_input_texture(&mut renderer, source.clone(), canvas, content, None)
+                    .unwrap();
+            let mut reference =
+                Offscreen::<GlesTexture>::create_buffer(&mut renderer, Fourcc::Abgr8888, canvas.into())
+                    .unwrap();
+            let element = TextureRenderElement::from_static_texture(
+                Id::new(),
+                renderer.context_id(),
+                Point::<f64, Physical>::from((content.loc.x as f64, content.loc.y as f64)),
+                source.clone(),
+                1,
+                Transform::Normal,
+                Some(1.0),
+                None,
+                Some((content.size.w, content.size.h).into()),
+                None,
+                Kind::Unspecified,
+            );
+            {
+                let mut framebuffer = renderer.bind(&mut reference).unwrap();
+                OutputDamageTracker::new(canvas, 1.0, Transform::Normal)
+                    .render_output(&mut renderer, &mut framebuffer, 0, &[element], [0.0; 4])
+                    .unwrap();
+            }
+            let (got, want) = (read(&mut renderer, &aligned), read(&mut renderer, &reference));
+            let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert_eq!(worst, 0, "content {content:?}");
+        }
     }
 }
 
