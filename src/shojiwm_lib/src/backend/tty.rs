@@ -54,10 +54,7 @@ use smithay::{
         drm::control::{ModeTypeFlags, connector, crtc},
         gbm::{BufferObjectFlags, Device, Format},
         rustix::fs::OFlags,
-        wayland_protocols::wp::{
-            linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
-            presentation_time::server::wp_presentation_feedback,
-        },
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         wayland_server::Resource,
     },
     render_elements,
@@ -816,6 +813,7 @@ type GbmDrmOutput = DrmOutput<
     DrmDeviceFd,
 >;
 
+mod feedback;
 mod headless;
 pub(crate) use headless::{attach_headless_output, detach_headless_output};
 
@@ -1552,20 +1550,16 @@ struct SurfaceData {
     /// Bumped on every power change; retires the powered-off frame callback timer.
     power_generation: u64,
     dmabuf_feedback: SurfaceDmabufFeedback,
-    /// Set when this output hangs off another GPU than the one clients render with; see
-    /// `CrossGpuTarget`.
+    /// Set when this output's GPU cannot composite; see `CrossGpuTarget`.
     cross_gpu: Option<CrossGpuTarget>,
 }
 
-/// Frames for an output driven by a secondary GPU (on a hybrid laptop, a monitor on the dGPU's
-/// port while clients render on the iGPU).
+/// Frames for an output of a GPU that cannot composite (see `BackendData::composites`).
 ///
-/// That GPU cannot sample the client buffers: they are laid out (modifiers) for the GPU that
-/// rendered them, and the NVIDIA driver rejects them outright, which left every window black.
-/// So the frame is rendered on the render GPU like any other output's, into a LINEAR buffer,
-/// and the secondary GPU only draws that one buffer into its own framebuffer. LINEAR is the
-/// layout every GPU can import (NVIDIA as an external-only texture). It is also why all of the
-/// effect and snapshot machinery keeps running on a single renderer.
+/// The frame is rendered on the GPU clients render with, into a LINEAR buffer, and the
+/// output's GPU only draws that one buffer into its own framebuffer. LINEAR is the layout
+/// every GPU can import (NVIDIA as an external-only texture). Nothing of a client can go on a
+/// plane of the output's GPU then.
 struct CrossGpuTarget {
     swapchain: smithay::backend::allocator::Swapchain<GbmAllocator<DrmDeviceFd>>,
     size: Size<i32, Buffer>,
@@ -2415,6 +2409,10 @@ pub struct BackendData {
     /// This GPU can render into fp16 targets (probed once at device_added);
     /// gates HDR10 output modes, which need the fp16 intermediate.
     pub supports_fp16: bool,
+    /// This GPU's renderer composites its own outputs. When it cannot (no offscreen render
+    /// target, or `SHOJI_CROSS_GPU_COMPOSITING=1`), the GPU clients render with draws them and
+    /// this one copies the frame to the screen (`CrossGpuTarget`).
+    pub composites: bool,
     surfaces: HashMap<crtc::Handle, SurfaceData>,
     /// The device's vblank event source. It holds a clone of the device fd, so closing the
     /// device has to remove it.
@@ -2423,6 +2421,27 @@ pub struct BackendData {
     /// atomic commit tests. Bounds the recovery path: a configuration the
     /// kernel keeps rejecting must not turn into an endless reset loop.
     surface_reset_attempts: HashMap<crtc::Handle, (Instant, u32)>,
+}
+
+fn probe_offscreen_render_support(renderer: &mut GlesRenderer) -> bool {
+    let size = Size::<i32, Buffer>::from((16, 16));
+    let rendered = Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, size)
+        .map_err(|error| error.to_string())
+        .and_then(|mut texture| {
+            let mut framebuffer = renderer.bind(&mut texture).map_err(|e| e.to_string())?;
+            let mut frame = renderer
+                .render(&mut framebuffer, Size::from((16, 16)), Transform::Normal)
+                .map_err(|e| e.to_string())?;
+            use smithay::backend::renderer::Frame;
+            frame
+                .clear(Color32F::TRANSPARENT, &[Rectangle::from_size(Size::from((16, 16)))])
+                .map_err(|e| e.to_string())?;
+            frame.finish().map(|_| ()).map_err(|e| e.to_string())
+        });
+    if let Err(error) = &rendered {
+        warn!(%error, "gpu cannot render offscreen");
+    }
+    rendered.is_ok()
 }
 
 fn driver_load_error(path: &Path, step: &str, error: &dyn std::fmt::Display) -> std::io::Error {
@@ -2659,6 +2678,9 @@ pub fn device_added(
 
     let supports_fp16 = crate::backend::hdr_pipeline::probe_fp16_render_support(&mut renderer);
     info!(?node, supports_fp16, "probed fp16 render target support");
+    let composites = !crate::env_flag!("SHOJI_CROSS_GPU_COMPOSITING")
+        && probe_offscreen_render_support(&mut renderer);
+    info!(?node, composites, "probed whether the gpu composites its own outputs");
 
     let drm_loop_handle = loop_handle.clone();
     let drm_events = loop_handle.insert_source(drm_events, move |event, metadata, state| {
@@ -2679,6 +2701,7 @@ pub fn device_added(
         renderer,
         gbm,
         supports_fp16,
+        composites,
         surfaces: HashMap::new(),
         surface_reset_attempts: HashMap::new(),
         drm_events,
@@ -13316,14 +13339,10 @@ fn is_nvidia_compressed_modifier(modifier: smithay::backend::allocator::Modifier
 
 fn surface_dmabuf_feedback(
     drm_output: &GbmDrmOutput,
-    render_formats: FormatSet,
+    main: (DrmNode, &FormatSet),
+    output_formats: &FormatSet,
     scanout_node: DrmNode,
 ) -> Result<SurfaceDmabufFeedback, Box<dyn std::error::Error>> {
-    let scanout_formats = render_formats
-        .iter()
-        .filter(|format| !is_nvidia_compressed_modifier(format.modifier))
-        .copied()
-        .collect::<FormatSet>();
     let (primary_formats, primary_or_overlay_formats) = drm_output.with_compositor(|compositor| {
         let drm_surface = compositor.surface();
         let primary_formats = drm_surface.plane_info().formats.clone();
@@ -13340,44 +13359,22 @@ fn surface_dmabuf_feedback(
             .collect::<FormatSet>();
         (primary_formats, primary_or_overlay_formats)
     });
-
-    let primary_scanout_formats = primary_formats
-        .intersection(&scanout_formats)
-        .copied()
-        .collect::<Vec<_>>();
-    let primary_or_overlay_scanout_formats = primary_or_overlay_formats
-        .intersection(&scanout_formats)
-        .copied()
-        .collect::<Vec<_>>();
-
+    let (render, scanout) = feedback::plan_surface_feedback(&feedback::FeedbackInputs {
+        main_device: main.0.dev_id(),
+        main_formats: main.1,
+        output_device: scanout_node.dev_id(),
+        output_formats,
+        primary_plane_formats: &primary_formats,
+        primary_or_overlay_plane_formats: &primary_or_overlay_formats,
+    });
     info!(
         ?scanout_node,
-        render_feedback_format_count = render_formats.iter().count(),
-        scanout_feedback_format_count = scanout_formats.iter().count(),
-        filtered_nvidia_compressed_formats =
-            render_formats.iter().count() - scanout_formats.iter().count(),
-        primary_scanout_format_count = primary_scanout_formats.len(),
-        primary_or_overlay_scanout_format_count = primary_or_overlay_scanout_formats.len(),
-        "built tty output dmabuf scanout feedback"
+        main_node = ?main.0,
+        render_tranches = %render.summary(),
+        scanout_tranches = %scanout.summary(),
+        "built tty output dmabuf feedback (tranches as device:kind:formats)"
     );
-
-    let render = DmabufFeedbackBuilder::new(scanout_node.dev_id(), render_formats).build()?;
-    let scanout = DmabufFeedbackBuilder::new(scanout_node.dev_id(), scanout_formats)
-        .add_preference_tranche(
-            scanout_node.dev_id(),
-            TrancheFlags::Scanout,
-            primary_scanout_formats,
-            4u32..=6,
-        )
-        .add_preference_tranche(
-            scanout_node.dev_id(),
-            TrancheFlags::Scanout,
-            primary_or_overlay_scanout_formats,
-            4u32..=6,
-        )
-        .build()?;
-
-    Ok(SurfaceDmabufFeedback { render, scanout })
+    Ok(feedback::build_surface_feedback(&render, &scanout)?)
 }
 
 /// A connector whose `connector_connected` failed and still owes us an output.
@@ -13694,12 +13691,20 @@ fn connector_connected(
         "connected tty output"
     );
 
-    // An output of a GPU other than the one clients render with is rendered on the latter and
-    // copied over (see `CrossGpuTarget`). Its clients are then best served buffers for the
-    // render GPU, not for this one.
+    // Each GPU composites its own outputs. One whose renderer cannot (see
+    // `BackendData::composites`) has the GPU clients render with draw its frames, which it
+    // then only copies to the screen (see `CrossGpuTarget`); its clients are then best served
+    // buffers for that GPU.
+    let main = state
+        .tty_render_node
+        .and_then(|render_node| {
+            let render_backend = state.tty_backends.get(&render_node)?;
+            Some((render_node, render_backend.renderer.dmabuf_formats()))
+        })
+        .unwrap_or_else(|| (node, state.tty_backends[&node].renderer.dmabuf_formats()));
     let cross_gpu_render = state
         .tty_render_node
-        .filter(|render_node| *render_node != node)
+        .filter(|render_node| *render_node != node && !state.tty_backends[&node].composites)
         .and_then(|render_node| {
             state.tty_backends.get(&render_node).map(|render_backend| {
                 (
@@ -13749,7 +13754,8 @@ fn connector_connected(
                     }
                     None => surface_dmabuf_feedback(
                         &drm_output,
-                        backend.renderer.dmabuf_formats(),
+                        (main.0, &main.1),
+                        &backend.renderer.dmabuf_formats(),
                         node,
                     ),
                 };
@@ -13781,7 +13787,7 @@ fn connector_connected(
             ?node,
             ?render_node,
             output = %output.name(),
-            "output is on another gpu than clients render with; rendering it there and copying"
+            "output's gpu cannot composite; rendering it on the clients' gpu and copying"
         );
         CrossGpuTarget::new(&gbm, &output)
     });
@@ -14188,7 +14194,14 @@ fn reapply_hdr_connector_state(
 fn hdr_render_supports_fp16(state: &crate::state::ShojiWM, node: DrmNode) -> bool {
     let render_node = state
         .tty_render_node
-        .filter(|render_node| *render_node != node && state.tty_backends.contains_key(render_node))
+        .filter(|render_node| {
+            *render_node != node
+                && state.tty_backends.contains_key(render_node)
+                && state
+                    .tty_backends
+                    .get(&node)
+                    .is_some_and(|backend| !backend.composites)
+        })
         .unwrap_or(node);
     state
         .tty_backends
