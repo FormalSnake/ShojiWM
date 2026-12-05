@@ -36,3 +36,13 @@ debug = "line-tables-only"
 # the fastest possible edit-rebuild loop.
 [profile.dev.package."*"]
 opt-level = 3
+
+# wayland-backend 0.3.16 with two changes. An event or a protocol error for a
+# client libwayland is already destroying is dropped instead of panicking in
+# the resource destructor. A panic in a request, bind or destroy handler is
+# caught and its client disconnected: unwinding through libwayland's dispatch
+# aborts, which took the session with it.
+# wayland-sys comes from the same tree so the build links one copy of it.
+[patch.crates-io]
+wayland-backend = { git = "https://github.com/FormalSnake/wayland-rs", rev = "b3c0422985f438244d8b116b8e5301af12fc39cd" }
+wayland-sys = { git = "https://github.com/FormalSnake/wayland-rs", rev = "b3c0422985f438244d8b116b8e5301af12fc39cd" }

@@ -7036,8 +7036,7 @@ dependencies = [
 [[package]]
 name = "wayland-backend"
 version = "0.3.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "016ccf01d1c58b6f8999612813e17c9b2390f7d70671428869913310f83f54b8"
+source = "git+https://github.com/FormalSnake/wayland-rs?rev=b3c0422985f438244d8b116b8e5301af12fc39cd#b3c0422985f438244d8b116b8e5301af12fc39cd"
 dependencies = [
  "cc",
  "downcast-rs",
@@ -7187,8 +7186,7 @@ dependencies = [
 [[package]]
 name = "wayland-sys"
 version = "0.31.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
+source = "git+https://github.com/FormalSnake/wayland-rs?rev=b3c0422985f438244d8b116b8e5301af12fc39cd#b3c0422985f438244d8b116b8e5301af12fc39cd"
 dependencies = [
  "dlib",
  "libc",
