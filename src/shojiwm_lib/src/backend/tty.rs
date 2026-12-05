@@ -616,33 +616,274 @@ impl std::error::Error for SwapchainAllocationFailed {}
 
 const ALLOCATION_RETRY_DELAY: Duration = Duration::from_millis(250);
 
-fn schedule_allocation_retry(
+/// The window's close-animation copy is wanted: the window is on screen. A
+/// window that is not keeps none, and gets a fresh one when its close starts
+/// (`capture_live_snapshot_for_close`) or when it is drawn again.
+fn note_close_snapshot_drawn(window_id: &str, output: &str) {
+    crate::backend::gpu_memory::note_drawn(&format!("close-snapshot:{window_id}"), output, || {
+        crate::backend::gpu_memory::CacheOwner::CloseSnapshot {
+            window_id: window_id.to_owned(),
+        }
+    });
+}
+
+/// A framebuffer backdrop's blur targets, kept in the decoration's
+/// `shader_cache` under `state_key`, were drawn.
+fn note_effect_state_drawn(window_id: &str, state_key: &str, output: &str) {
+    crate::backend::gpu_memory::note_drawn(
+        &format!("effect-state:{window_id}:{state_key}"),
+        output,
+        || crate::backend::gpu_memory::CacheOwner::EffectState {
+            window_id: window_id.to_owned(),
+            state_key: state_key.to_owned(),
+        },
+    );
+}
+
+fn handle_allocation_failure(
     surface: &mut SurfaceData,
     loop_handle: &LoopHandle<'_, ShojiWM>,
     node: DrmNode,
     crtc: crtc::Handle,
 ) {
-    if surface.allocation_retry_armed {
-        return;
-    }
-    surface.allocation_retry_armed = true;
-    let armed = loop_handle.insert_source(
-        Timer::from_duration(ALLOCATION_RETRY_DELAY),
-        move |_, _, state| {
-            if let Some(surface) = state
-                .tty_backends
-                .get_mut(&node)
-                .and_then(|backend| backend.surfaces.get_mut(&crtc))
-            {
-                surface.allocation_retry_armed = false;
+    use crate::backend::gpu_memory::AllocationFailure;
+    match surface.allocation_retry.failed() {
+        AllocationFailure::Purge => {
+            loop_handle.insert_idle(move |state| {
+                release_gpu_memory_off_screen(state, None, "swapchain allocation failed");
+                if let Some(surface) = state
+                    .tty_backends
+                    .get_mut(&node)
+                    .and_then(|backend| backend.surfaces.get_mut(&crtc))
+                {
+                    surface.allocation_retry.purged();
+                }
+                state.schedule_redraw();
+            });
+        }
+        AllocationFailure::Backoff => {
+            let armed = loop_handle.insert_source(
+                Timer::from_duration(ALLOCATION_RETRY_DELAY),
+                move |_, _, state| {
+                    let Some(surface) = state
+                        .tty_backends
+                        .get_mut(&node)
+                        .and_then(|backend| backend.surfaces.get_mut(&crtc))
+                    else {
+                        return TimeoutAction::Drop;
+                    };
+                    surface.allocation_retry.timer_fired();
+                    // No frame reaches the screen while the retry waits, so clients get
+                    // their callbacks here, as on an output that is switched off.
+                    surface.frame_callback_sequence =
+                        surface.frame_callback_sequence.wrapping_add(1);
+                    let sequence = surface.frame_callback_sequence;
+                    let output = surface.output.clone();
+                    let now = Duration::from(state.clock.now());
+                    state.send_primary_frame_callbacks_for_output(&output, now, Some(sequence));
+                    let _ = state.display_handle.flush_clients();
+                    state.schedule_redraw();
+                    TimeoutAction::Drop
+                },
+            );
+            if armed.is_err() {
+                surface.allocation_retry.timer_fired();
             }
-            state.schedule_redraw();
-            TimeoutAction::Drop
+        }
+        AllocationFailure::Pending => {}
+    }
+}
+
+/// How often caches an output stopped drawing are looked for. They are only
+/// freed once idle for `gpu_memory::IDLE_GRACE`.
+const GPU_MEMORY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Frees what outputs stopped drawing even while no output renders: an idle
+/// desktop builds no frames that could do it.
+pub(super) fn start_gpu_memory_sweep(loop_handle: &LoopHandle<'static, ShojiWM>) {
+    let inserted = loop_handle.insert_source(
+        Timer::from_duration(GPU_MEMORY_SWEEP_INTERVAL),
+        |_, _, state| {
+            sweep_idle_gpu_memory(state);
+            TimeoutAction::ToDuration(GPU_MEMORY_SWEEP_INTERVAL)
         },
     );
-    if armed.is_err() {
-        surface.allocation_retry_armed = false;
+    if inserted.is_err() {
+        warn!("failed to schedule the idle gpu memory sweep");
     }
+}
+
+fn sweep_idle_gpu_memory(state: &mut ShojiWM) {
+    if !state.tty_session_active {
+        return;
+    }
+    let released = release_undrawn_caches(state, crate::backend::gpu_memory::IDLE_GRACE, None);
+    for backend in state.tty_backends.values_mut() {
+        crate::backend::motion_blur::forget_idle_copies(&mut backend.renderer);
+        crate::backend::scene3d::delete_retired(&mut backend.renderer);
+        // Dropped textures are only deleted once the context is current again.
+        let _ = backend.renderer.cleanup_texture_cache();
+    }
+    if released > 0 {
+        debug!(
+            released,
+            memory = %gpu_memory_report(state),
+            "freed caches outputs stopped drawing"
+        );
+    }
+}
+
+/// Frees everything not on screen right now: what an output did not draw in
+/// its latest frame (all outputs', or `only`'s), and the motion blur copies.
+fn release_gpu_memory_off_screen(state: &mut ShojiWM, only: Option<&str>, reason: &'static str) {
+    let released = release_undrawn_caches(state, Duration::ZERO, only);
+    for backend in state.tty_backends.values_mut() {
+        crate::backend::motion_blur::forget_copies(&mut backend.renderer);
+        crate::backend::scene3d::delete_retired(&mut backend.renderer);
+        let _ = backend.renderer.cleanup_texture_cache();
+    }
+    debug!(
+        reason,
+        output = ?only,
+        released,
+        memory = %gpu_memory_report(state),
+        "freed gpu memory not on screen"
+    );
+}
+
+/// Frees the caches `gpu_memory`'s ledger finds undrawn for `grace`.
+fn release_undrawn_caches(state: &mut ShojiWM, grace: Duration, only: Option<&str>) -> usize {
+    use crate::backend::gpu_memory::CacheOwner;
+    let released = crate::backend::gpu_memory::take_idle(Instant::now(), grace, only);
+    for (key, owner) in &released {
+        match owner {
+            CacheOwner::WindowBackdrop {
+                window_id,
+                cache_key,
+            } => {
+                crate::backend::shader_effect::purge_shared_effect_pipeline(key);
+                if let Some(decoration) = state
+                    .window_decorations
+                    .values_mut()
+                    .find(|decoration| decoration.snapshot.id == *window_id)
+                {
+                    decoration.backdrop_cache.remove(cache_key);
+                }
+            }
+            CacheOwner::LayerBackdrop { cache_key } => {
+                crate::backend::shader_effect::purge_shared_effect_pipeline(key);
+                state.layer_backdrop_cache.remove(cache_key);
+            }
+            CacheOwner::EffectState {
+                window_id,
+                state_key,
+            } => {
+                if let Some(effect) = state
+                    .window_decorations
+                    .values_mut()
+                    .find(|decoration| decoration.snapshot.id == *window_id)
+                    .and_then(|decoration| decoration.shader_cache.get_mut(state_key))
+                {
+                    effect.release_backdrop_pipeline();
+                }
+            }
+            CacheOwner::CloseSnapshot { window_id } => {
+                // A closing window's copy has moved to `closing_window_snapshots`; whatever
+                // is under its id now belongs to the animation.
+                if !state.closing_window_snapshots.contains_key(window_id) {
+                    state.live_window_snapshots.remove(window_id);
+                    state.live_window_snapshot_trackers.remove(window_id);
+                }
+            }
+        }
+    }
+    released.len()
+}
+
+fn gpu_memory_report(state: &mut ShojiWM) -> crate::backend::gpu_memory::MemoryReport {
+    use crate::backend::gpu_memory::{CacheOwner, MemoryReport, OutputMemory};
+    use crate::backend::shader_effect::{shared_effect_pipeline_bytes, texture_bytes};
+    fn decoration<'a>(
+        state: &'a ShojiWM,
+        window_id: &str,
+    ) -> Option<&'a crate::ssd::WindowDecorationState> {
+        state
+            .window_decorations
+            .values()
+            .find(|decoration| decoration.snapshot.id == window_id)
+    }
+    let region_bytes = |state: &ShojiWM, window_id: &str, cache_key: &str| -> u64 {
+        decoration(state, window_id)
+            .and_then(|decoration| decoration.backdrop_cache.get(cache_key))
+            .and_then(|cached| cached.region.as_ref())
+            .map(|region| {
+                [&region.backdrop, &region.xray]
+                    .into_iter()
+                    .flatten()
+                    .map(|snapshot| texture_bytes(&snapshot.texture))
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+    let mut report = MemoryReport::default();
+    for backend in state.tty_backends.values() {
+        for surface in backend.surfaces.values() {
+            let name = surface.output.name();
+            let (swapchain_buffers, swapchain_bytes) =
+                surface.target.swapchain_estimate(&surface.output);
+            let backdrops = crate::backend::gpu_memory::with_ledger(|ledger| {
+                ledger
+                    .on_output(&name)
+                    .filter(|(_, owner)| !matches!(owner, CacheOwner::CloseSnapshot { .. }))
+                    .map(|(key, owner)| (key.to_owned(), owner.clone()))
+                    .collect::<Vec<_>>()
+            });
+            let blur_bytes = backdrops
+                .iter()
+                .map(|(key, owner)| {
+                    shared_effect_pipeline_bytes(key).unwrap_or(0)
+                        + match owner {
+                            CacheOwner::WindowBackdrop {
+                                window_id,
+                                cache_key,
+                            } => region_bytes(state, window_id, cache_key),
+                            CacheOwner::EffectState {
+                                window_id,
+                                state_key,
+                            } => decoration(state, window_id)
+                                .and_then(|decoration| decoration.shader_cache.get(state_key))
+                                .map_or(0, |effect| effect.backdrop_pipeline_bytes()),
+                            _ => 0,
+                        }
+                })
+                .sum();
+            report.outputs.push(OutputMemory {
+                name,
+                swapchain_buffers,
+                swapchain_bytes,
+                blur_entries: backdrops.len() as u64,
+                blur_bytes,
+            });
+        }
+    }
+    report.snapshot_bytes = state
+        .live_window_snapshots
+        .values()
+        .chain(state.complete_window_snapshots.values())
+        .chain(
+            state
+                .closing_window_snapshots
+                .values()
+                .map(|closing| &closing.live),
+        )
+        .map(|snapshot| texture_bytes(&snapshot.texture))
+        .sum();
+    report.motion_blur_bytes = state
+        .tty_backends
+        .values_mut()
+        .map(|backend| crate::backend::motion_blur::copies_bytes(&mut backend.renderer))
+        .sum();
+    report
 }
 
 /// Whether a render/commit error chain bottoms out in a failed DRM atomic
@@ -840,6 +1081,23 @@ impl SurfaceTarget {
             Self::Drm(drm_output) => drm_output.reset_buffers(),
             Self::Headless(headless) => headless.reset_buffers(),
         }
+    }
+
+    /// Buffers the swapchain may hold and their bytes, at the output's mode.
+    fn swapchain_estimate(&self, output: &Output) -> (u64, u64) {
+        let Self::Drm(drm_output) = self else {
+            return (0, 0);
+        };
+        let Some(mode) = output.current_mode() else {
+            return (0, 0);
+        };
+        let buffers = crate::backend::gpu_memory::SWAPCHAIN_SLOTS;
+        let bytes = crate::backend::gpu_memory::texture_bytes(
+            mode.size.w,
+            mode.size.h,
+            Some(drm_output.format()),
+        );
+        (buffers, buffers * bytes)
     }
 
     fn update_cursor_position(
@@ -1450,8 +1708,8 @@ struct SurfaceData {
     /// held only while a GPU without implicit sync is present; see
     /// `collect_client_buffers_for_hold`.
     held_client_buffers: Vec<smithay::backend::renderer::utils::Buffer>,
-    /// A redraw is waiting out a failed swapchain allocation.
-    allocation_retry_armed: bool,
+    allocation_retry: crate::backend::gpu_memory::AllocationRetry,
+    scanout_hold: crate::backend::gpu_memory::ScanoutHold,
     frame_callback_timer_armed: bool,
     frame_callback_timer_generation: u64,
     commit_timing_timer_armed: bool,
@@ -1845,7 +2103,8 @@ impl SurfaceData {
             skipped_while_pending_count: 0,
             last_decoration_refresh_at: None,
             held_client_buffers: Vec::new(),
-            allocation_retry_armed: false,
+            allocation_retry: Default::default(),
+            scanout_hold: Default::default(),
             frame_callback_timer_armed: false,
             frame_callback_timer_generation: 0,
             commit_timing_timer_armed: false,
@@ -5551,6 +5810,14 @@ fn render_surface(
     if powered_off {
         return Ok(RenderSurfaceOutcome::Skipped);
     }
+    if state
+        .tty_backends
+        .get(&node)
+        .and_then(|backend| backend.surfaces.get(&crtc))
+        .is_some_and(|surface| surface.allocation_retry.blocks_redraw())
+    {
+        return Ok(RenderSurfaceOutcome::Skipped);
+    }
     if !state.runtime_output_render_enabled(&output.name())
         || state.space.output_geometry(&output).is_none()
     {
@@ -6243,6 +6510,7 @@ fn render_surface(
             scope: output.name(),
             passes: Default::default(),
         };
+        crate::backend::gpu_memory::begin_output_frame(&output.name());
         let built = crate::backend::composition::Builder::new(&composition_plan, &output.name())
             .build(&mut scene, &mut composition_targets, &scene_context);
         let stats = std::mem::take(&mut scene.stats);
@@ -7001,14 +7269,30 @@ fn render_surface(
                 }
             };
         let result = match render_frame_result {
-            Ok(result) => result,
+            Ok(result) => {
+                surface.allocation_retry.succeeded();
+                if surface
+                    .scanout_hold
+                    .frame(result.primary_scanout, Instant::now())
+                {
+                    let output_name = output.name();
+                    loop_handle.insert_idle(move |state| {
+                        release_gpu_memory_off_screen(
+                            state,
+                            Some(&output_name),
+                            "direct scanout held",
+                        );
+                    });
+                }
+                result
+            }
             Err(err) if err.is::<SwapchainAllocationFailed>() => {
                 warn!(
                     output = %output.name(),
                     ?err,
                     "tty swapchain allocation failed; dropping the frame and retrying",
                 );
-                schedule_allocation_retry(surface, loop_handle, node, crtc);
+                handle_allocation_failure(surface, loop_handle, node, crtc);
                 return Ok(RenderSurfaceOutcome::Skipped);
             }
             Err(err) => {
@@ -9996,6 +10280,16 @@ fn backdrop_shader_elements_for_window(
         })
         .filter_map(|cached| {
             let cache_key = format!("{}@{}", cached.stable_key, output.name());
+            let pipeline_key = format!(
+                "tty:window-backdrop:{}:{}",
+                decoration.snapshot.id, cache_key
+            );
+            crate::backend::gpu_memory::note_drawn(&pipeline_key, &output.name(), || {
+                crate::backend::gpu_memory::CacheOwner::WindowBackdrop {
+                    window_id: decoration.snapshot.id.clone(),
+                    cache_key: cache_key.clone(),
+                }
+            });
             let uses_backdrop = cached.shader.uses_backdrop_input();
             let uses_xray = cached.shader.uses_xray_backdrop_input();
             let render_as_backdrop = uses_backdrop || uses_xray;
@@ -10199,10 +10493,7 @@ fn backdrop_shader_elements_for_window(
                     let texture =
                         crate::backend::shader_effect::apply_effect_pipeline_cached_for_key(
                             renderer,
-                            format!(
-                                "tty:window-backdrop:{}:{}",
-                                decoration.snapshot.id, cache_key
-                            ),
+                            pipeline_key.clone(),
                             input_texture,
                             xray_texture,
                             capture_size,
@@ -10871,6 +11162,14 @@ fn configured_background_effect_elements_for_layer(
         effect_rect.width,
         effect_rect.height
     );
+    // Built on the backdrop key so its size and stack-position variants can be
+    // evicted together with the backdrop texture that aliases this pipeline's output.
+    let cache_key = format!("tty:layer-top:{}", stable_key);
+    crate::backend::gpu_memory::note_drawn(&cache_key, &output.name(), || {
+        crate::backend::gpu_memory::CacheOwner::LayerBackdrop {
+            cache_key: stable_key.clone(),
+        }
+    });
     let mut hasher = SignatureHasher::default();
     stable_key.hash(&mut hasher);
     if uses_backdrop || uses_xray {
@@ -11082,9 +11381,6 @@ fn configured_background_effect_elements_for_layer(
     if backdrop_effect.uses_layer_source_input() && layer_source_texture.is_none() {
         return Ok(Vec::new());
     }
-    // Built on the backdrop key so its size and stack-position variants can be
-    // evicted together with the backdrop texture that aliases this pipeline's output.
-    let cache_key = format!("tty:layer-top:{}", stable_key);
     let input_size = crate::backend::visual::logical_size_to_physical_buffer_size(
         actual_capture_geo.size.w,
         actual_capture_geo.size.h,
@@ -11343,6 +11639,12 @@ fn lower_layer_scene_elements(
                 effect_rect.width,
                 effect_rect.height
             );
+            let pipeline_key = format!("tty:layer-lower:{}", stable_key);
+            crate::backend::gpu_memory::note_drawn(&pipeline_key, &output.name(), || {
+                crate::backend::gpu_memory::CacheOwner::LayerBackdrop {
+                    cache_key: stable_key.clone(),
+                }
+            });
             let blur_padding = backdrop_effect.capture_padding.max(0);
             let capture_geo = smithay::utils::Rectangle::new(
                 smithay::utils::Point::from((
@@ -11595,7 +11897,7 @@ fn lower_layer_scene_elements(
             let texture = if let Some(layer_source_texture) = layer_source_texture {
                 crate::backend::shader_effect::apply_effect_pipeline_cached_for_key_with_layer_source(
                     renderer,
-                    format!("tty:layer-lower:{}", stable_key),
+                    pipeline_key.clone(),
                     input_texture,
                     xray_texture,
                     layer_source_texture,
@@ -11609,7 +11911,7 @@ fn lower_layer_scene_elements(
             } else {
                 crate::backend::shader_effect::apply_effect_pipeline_cached_for_key(
                     renderer,
-                    format!("tty:layer-lower:{}", stable_key),
+                    pipeline_key.clone(),
                     input_texture,
                     xray_texture,
                     input_size,
@@ -12021,6 +12323,7 @@ fn configured_background_framebuffer_effect_elements_for_window(
         crate::ssd::WindowDecorationState,
     >,
     window: &smithay::desktop::Window,
+    output: &Output,
     output_geo: smithay::utils::Rectangle<i32, Logical>,
     scale: smithay::utils::Scale<f64>,
     alpha: f32,
@@ -12040,10 +12343,12 @@ fn configured_background_framebuffer_effect_elements_for_window(
         .into_iter()
         .enumerate()
         .filter_map(|(index, rect)| {
+            let state_key = format!("__protocol_background_effect_framebuffer_{}", index);
+            note_effect_state_drawn(&decoration.snapshot.id, &state_key, &output.name());
             crate::backend::decoration::framebuffer_backdrop_element_for_window_rect(
                 renderer,
                 decoration,
-                format!("__protocol_background_effect_framebuffer_{}", index),
+                state_key,
                 rect,
                 effect_config.effect.clone(),
                 output_geo,
@@ -12114,6 +12419,16 @@ fn configured_background_effect_elements_for_window(
             let uses_xray = effect_config.effect.uses_xray_backdrop_input();
             let stable_key = format!("__protocol_background_effect_{}", index);
             let cache_key = format!("{}@{}", stable_key, output.name());
+            let pipeline_key = format!(
+                "tty:protocol-window:{}:{}",
+                decoration.snapshot.id, cache_key
+            );
+            crate::backend::gpu_memory::note_drawn(&pipeline_key, &output.name(), || {
+                crate::backend::gpu_memory::CacheOwner::WindowBackdrop {
+                    window_id: decoration.snapshot.id.clone(),
+                    cache_key: cache_key.clone(),
+                }
+            });
             let mut hasher = SignatureHasher::default();
             stable_key.hash(&mut hasher);
             let effect_rect = if apply_visual_transform {
@@ -12358,10 +12673,7 @@ fn configured_background_effect_elements_for_window(
             }
             let texture = crate::backend::shader_effect::apply_effect_pipeline_cached_for_key(
                 renderer,
-                format!(
-                    "tty:protocol-window:{}:{}",
-                    decoration.snapshot.id, cache_key
-                ),
+                pipeline_key,
                 input_texture,
                 xray_texture,
                 crate::backend::visual::logical_size_to_physical_buffer_size(
@@ -15372,6 +15684,9 @@ fn tty_window_stack_elements(
                 );
                 scene_elements.extend(popup_elements.into_iter().map(TtyRenderElements::Window));
                 scene_elements.extend(surface_elements.into_iter().map(TtyRenderElements::Window));
+                if primary && let Some(decoration) = window_decorations.get(window) {
+                    note_close_snapshot_drawn(&decoration.snapshot.id, &output.name());
+                }
                 continue;
             }
             let window_started_at = Instant::now();
@@ -15631,6 +15946,7 @@ fn tty_window_stack_elements(
             } else {
                 transform_snapshot_window_ids.remove(&window_id);
                 complete_window_snapshot_trackers.remove(&window_id);
+                complete_window_snapshots.remove(&window_id);
             }
             let mut ordered_ui_elements: Vec<(usize, TtyRenderElements)> = Vec::new();
             let mut ordered_backdrop_elements: Vec<(usize, TtyRenderElements)> = Vec::new();
@@ -15790,6 +16106,7 @@ fn tty_window_stack_elements(
                             &mut *renderer,
                             window_decorations,
                             window,
+                            output,
                             output_geo,
                             scale,
                             visual_state.opacity,
@@ -15810,6 +16127,17 @@ fn tty_window_stack_elements(
                     }
                 }
                 if let Some(decoration_state) = window_decorations.get_mut(window) {
+                    if !use_full_window_snapshot {
+                        for cached in &decoration_state.shader_buffers {
+                            if cached.shader.supports_framebuffer_backdrop() {
+                                note_effect_state_drawn(
+                                    &window_id,
+                                    &cached.stable_key,
+                                    &output.name(),
+                                );
+                            }
+                        }
+                    }
                     let mut ordered_background_items =
                     decoration::ordered_background_elements_for_window_with_framebuffer_backdrops(
                         &mut *renderer,
@@ -17476,13 +17804,10 @@ fn tty_window_stack_elements(
                         );
                         let frame_shape = window_effect_frame_shape(Some(decoration), effect);
                         let decoration = window_decorations.get_mut(window)?;
-                        let state = decoration
-                            .shader_cache
-                            .entry(format!(
-                                "window-effect:behind-root-surface@{}",
-                                output.name()
-                            ))
-                            .or_default();
+                        let state_key =
+                            format!("window-effect:behind-root-surface@{}", output.name());
+                        note_effect_state_drawn(&window_id, &state_key, &output.name());
+                        let state = decoration.shader_cache.entry(state_key).or_default();
                         return window_backdrop_effect_elements(
                             &mut *renderer,
                             state,
@@ -17579,10 +17904,9 @@ fn tty_window_stack_elements(
                     );
                     let frame_shape = window_effect_frame_shape(Some(decoration), effect);
                     let decoration = window_decorations.get_mut(window)?;
-                    let state = decoration
-                        .shader_cache
-                        .entry(format!("window-effect:behind@{}", output.name()))
-                        .or_default();
+                    let state_key = format!("window-effect:behind@{}", output.name());
+                    note_effect_state_drawn(&window_id, &state_key, &output.name());
+                    let state = decoration.shader_cache.entry(state_key).or_default();
                     return window_backdrop_effect_elements(
                         &mut *renderer,
                         state,
@@ -17785,6 +18109,9 @@ fn tty_window_stack_elements(
                 && let Some(live_snapshot) = live_window_snapshots.get_mut(&decoration.snapshot.id)
             {
                 snapshot::retarget_snapshot_rect(live_snapshot, decoration.client_rect);
+            }
+            if primary && let Some(snapshot_id) = snapshot_id.as_ref() {
+                note_close_snapshot_drawn(snapshot_id, &output.name());
             }
             let should_seed_close_snapshot = primary
                 && window_decorations

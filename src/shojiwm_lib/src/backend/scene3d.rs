@@ -85,6 +85,31 @@ struct Scene3dProgramCache(Mutex<Option<Scene3dProgram>>);
 /// GL objects of targets dropped since their context was last current.
 static RETIRED: Mutex<Vec<(ContextId<GlesTexture>, Framebuffers)>> = Mutex::new(Vec::new());
 
+fn take_retired(context: &ContextId<GlesTexture>) -> Vec<(ContextId<GlesTexture>, Framebuffers)> {
+    let mut retired = RETIRED.lock().unwrap();
+    let (current, other): (Vec<_>, Vec<_>) =
+        retired.drain(..).partition(|(owner, _)| owner == context);
+    *retired = other;
+    current
+}
+
+/// Deletes the GL objects of `renderer`'s dropped targets. A render deletes
+/// them too, but the last scene going leaves none to.
+pub fn delete_retired(renderer: &mut GlesRenderer) {
+    let retired = take_retired(&renderer.context_id());
+    if retired.is_empty() {
+        return;
+    }
+    let deleted = renderer.with_context(|gl| unsafe {
+        for (_, framebuffers) in retired {
+            framebuffers.delete(gl);
+        }
+    });
+    if let Err(error) = deleted {
+        tracing::warn!(?error, "failed to delete retired 3D scene framebuffers");
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Framebuffers {
     size: (i32, i32),
@@ -184,13 +209,7 @@ impl Scene3dTarget {
         let reuse = previous.filter(|framebuffers| {
             framebuffers.size == (size.w, size.h) && self.antialias == antialias
         });
-        let retired = {
-            let mut retired = RETIRED.lock().unwrap();
-            let (current, other): (Vec<_>, Vec<_>) =
-                retired.drain(..).partition(|(owner, _)| *owner == context);
-            *retired = other;
-            current
-        };
+        let retired = take_retired(&context);
 
         let framebuffers = renderer.with_context(|gl| unsafe {
             for (_, framebuffers) in retired {

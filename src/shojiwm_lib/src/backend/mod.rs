@@ -10,6 +10,7 @@ pub mod damage_blink;
 pub mod decoration;
 pub mod dnd;
 pub mod fps_counter;
+pub mod gpu_memory;
 pub mod hdr_cursor;
 pub mod hdr_pipeline;
 pub mod icon;
@@ -402,6 +403,7 @@ pub fn run_tty_udev(
     state.enable_initial_decoration_runtime();
     state.warp_cursor_to_initial_output_center();
     state.warmup_decoration_runtime();
+    tty::start_gpu_memory_sweep(&event_loop.handle());
 
     let maintenance_debug = tty_maintenance_debug_enabled();
     let mut last_idle_maintenance_at = Instant::now();

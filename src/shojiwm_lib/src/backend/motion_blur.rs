@@ -259,6 +259,28 @@ pub fn forget_copies(renderer: &mut GlesRenderer) {
         .clear();
 }
 
+/// Drops the copies no pass has used for [`IDLE`]; a pass only drops them
+/// when it copies again, which may never come.
+pub fn forget_idle_copies(renderer: &mut GlesRenderer) {
+    let now = Instant::now();
+    copies(renderer)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .held
+        .retain(|copy| now.duration_since(copy.used) < IDLE);
+}
+
+/// Estimated bytes of this GL context's copies.
+pub fn copies_bytes(renderer: &mut GlesRenderer) -> u64 {
+    copies(renderer)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .held
+        .iter()
+        .map(|copy| crate::backend::shader_effect::texture_bytes(&copy.texture))
+        .sum()
+}
+
 /// The passes of one frame of an output, counted over every windows node
 /// the frame draws: what one node cannot see of the others.
 #[derive(Debug, Clone, Default)]
@@ -658,7 +680,18 @@ impl RenderElement<GlesRenderer> for MotionBlurElement {
                 .copies
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let copy = copies.fit(frame.renderer().as_mut(), (size.w, size.h).into())?;
+            // As for a backdrop capture: an error out of here would cost the whole frame and
+            // the swapchain's buffers. Without its copy the pass draws nothing.
+            let copy = match copies.fit(frame.renderer().as_mut(), (size.w, size.h).into()) {
+                Ok(copy) => copy,
+                Err(error) => {
+                    tracing::warn!(
+                        ?error,
+                        "no memory for a motion blur copy; skipping the streak"
+                    );
+                    return Ok(());
+                }
+            };
             copy.of = Some((self.id.clone(), dst.loc));
             copy.texture.tex_id()
         };
@@ -1603,5 +1636,32 @@ mod tests {
         assert_eq!(copies.lock().unwrap().held.len(), 2);
         forget_copies(&mut renderer);
         assert!(copies.lock().unwrap().held.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires surfaceless EGL; renders only offscreen buffers"]
+    fn copies_no_pass_used_for_a_while_go_without_another_pass() {
+        use smithay::backend::egl::{EGLContext, EGLDisplay, native::EGLSurfacelessDisplay};
+
+        let display = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }.unwrap();
+        let context = EGLContext::new(&display).unwrap();
+        let mut renderer = unsafe { GlesRenderer::new(context) }.unwrap();
+        let copies = copies(&mut renderer);
+        for size in [DESK, (DESK.1, 300)] {
+            copies
+                .lock()
+                .unwrap()
+                .fit(&mut renderer, size.into())
+                .unwrap();
+        }
+        let bytes = (DESK.0 * DESK.1 + DESK.1 * 300) as u64 * 4;
+        assert_eq!(copies_bytes(&mut renderer), bytes);
+        forget_idle_copies(&mut renderer);
+        assert_eq!(copies.lock().unwrap().held.len(), 2);
+        copies.lock().unwrap().held[0].used -= IDLE;
+        forget_idle_copies(&mut renderer);
+        let held = copies.lock().unwrap().held.len();
+        assert_eq!(held, 1);
+        assert_eq!(copies_bytes(&mut renderer), DESK.1 as u64 * 300 * 4);
     }
 }

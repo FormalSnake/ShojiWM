@@ -183,6 +183,29 @@ pub struct ShaderEffectElementState {
     layer_source: Option<(u64, GlesTexture)>,
 }
 
+impl ShaderEffectElementState {
+    /// Frees what a framebuffer backdrop keeps between frames: its blur
+    /// targets and its `layerSource()` capture. The next draw makes them again.
+    pub fn release_backdrop_pipeline(&mut self) {
+        self.backdrop_pipeline = Arc::default();
+        self.layer_source = None;
+    }
+
+    pub fn backdrop_pipeline_bytes(&self) -> u64 {
+        let pipeline = self
+            .backdrop_pipeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pipeline
+            .estimated_bytes();
+        pipeline
+            + self
+                .layer_source
+                .as_ref()
+                .map_or(0, |(_, texture)| texture_bytes(texture))
+    }
+}
+
 impl Default for ShaderEffectElementState {
     fn default() -> Self {
         Self {
@@ -273,6 +296,28 @@ thread_local! {
 const GPU_TIMING_QUERY_COUNT: usize = 2048;
 const GPU_TIMING_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const SHARED_EFFECT_PIPELINE_CACHE_LIMIT: usize = 128;
+
+/// Drops the shared effect pipeline stored under `key`, with every target,
+/// blur level and state texture it holds.
+pub fn purge_shared_effect_pipeline(key: &str) -> bool {
+    SHARED_EFFECT_PIPELINE_CACHES.with(|caches| caches.borrow_mut().entries.remove(key).is_some())
+}
+
+/// Estimated bytes the shared effect pipeline under `key` holds.
+pub fn shared_effect_pipeline_bytes(key: &str) -> Option<u64> {
+    SHARED_EFFECT_PIPELINE_CACHES.with(|caches| {
+        caches
+            .borrow()
+            .entries
+            .get(key)
+            .map(|entry| entry.pipeline.estimated_bytes())
+    })
+}
+
+pub fn texture_bytes(texture: &GlesTexture) -> u64 {
+    let size = texture.size();
+    crate::backend::gpu_memory::texture_bytes(size.w, size.h, texture.format())
+}
 
 pub fn purge_shared_effect_pipeline_caches_for_window(window_id: &str) {
     SHARED_EFFECT_PIPELINE_CACHES.with(|caches| {
@@ -1025,6 +1070,35 @@ pub(crate) unsafe fn ensure_blur_scratch_fbo(gl: &smithay::backend::renderer::gl
     })
 }
 
+fn ensure_backdrop_capture_textures(
+    renderer: &mut GlesRenderer,
+    inner: &mut BackdropFramebufferCache,
+    size: Size<i32, Buffer>,
+    scratch_size: Option<Size<i32, Buffer>>,
+) -> Result<(), GlesError> {
+    if inner
+        .framebuffer
+        .as_ref()
+        .is_none_or(|fb| fb.size() != size)
+    {
+        inner.framebuffer = Some(renderer.create_buffer(Fourcc::Abgr8888, size)?);
+    }
+    match scratch_size {
+        None => inner.transformed_scratch = None,
+        Some(scratch_size) => {
+            if inner
+                .transformed_scratch
+                .as_ref()
+                .is_none_or(|tex| tex.size() != scratch_size)
+            {
+                inner.transformed_scratch =
+                    Some(renderer.create_buffer(Fourcc::Abgr8888, scratch_size)?);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 struct BackdropFramebufferCache {
     framebuffer: Option<GlesTexture>,
@@ -1093,6 +1167,20 @@ struct EffectStateSlot {
 }
 
 impl EffectPipelineCache {
+    fn estimated_bytes(&self) -> u64 {
+        let targets = self
+            .targets
+            .iter()
+            .map(|target| texture_bytes(&target.texture));
+        let pyramids = self.blur_pyramids.iter().flatten().map(texture_bytes);
+        let states = self
+            .states
+            .values()
+            .flat_map(|slot| slot.textures.iter())
+            .map(texture_bytes);
+        targets.chain(pyramids).chain(states).sum()
+    }
+
     fn begin_frame(&mut self) {
         self.run = self.run.wrapping_add(1);
         let run = self.run;
@@ -2201,24 +2289,19 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
         {
             let mut guard = frame.renderer();
             let renderer = guard.as_mut();
-            let recreate = inner
-                .framebuffer
-                .as_ref()
-                .is_none_or(|fb| fb.size() != size);
-            if recreate {
-                inner.framebuffer = Some(renderer.create_buffer(Fourcc::Abgr8888, size)?);
-            }
-            if render_transform == Transform::Normal {
-                inner.transformed_scratch = None;
-            } else {
-                let recreate_scratch = inner
-                    .transformed_scratch
-                    .as_ref()
-                    .is_none_or(|tex| tex.size() != blit_size);
-                if recreate_scratch {
-                    inner.transformed_scratch =
-                        Some(renderer.create_buffer(Fourcc::Abgr8888, blit_size)?);
-                }
+            // An error out of here fails the whole frame, and smithay answers that by dropping
+            // every swapchain buffer and allocating them again: with video memory full, a
+            // missing blur would cost the frame. Without a capture the element draws nothing.
+            let scratch_size = (render_transform != Transform::Normal).then_some(blit_size);
+            if let Err(err) =
+                ensure_backdrop_capture_textures(renderer, &mut inner, size, scratch_size)
+            {
+                warn!(
+                    ?err,
+                    "no memory for a backdrop capture; drawing this frame without the effect"
+                );
+                *inner = BackdropFramebufferCache::default();
+                return Ok(());
             }
             inner.rendered = None;
             inner.sample_src = Some(sample_src);
