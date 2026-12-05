@@ -1028,16 +1028,28 @@ impl DmabufHandler for ShojiWM {
             }
             return;
         }
-        // Each GPU composites its own outputs, so a buffer is usable if any of them can sample
-        // it: one that cannot draws nothing of that surface until the client reallocates for
-        // the feedback of the output the surface is on. The GPU clients render with is asked
-        // first; the others import on their first draw.
-        let render_node = self.tty_render_node;
-        let mut backends = self.tty_backends.iter_mut().collect::<Vec<_>>();
-        backends.sort_by_key(|(node, _)| Some(**node) != render_node);
-        let imported = backends
-            .into_iter()
-            .any(|(_, backend)| backend.renderer.import_dmabuf(&dmabuf, None).is_ok());
+        // The buffer's node names the GPU that exported it: that GPU imports it, puts it on
+        // its planes and copies it for every other GPU (`tty::foreign_buffer`). A buffer from
+        // no GPU here is usable if any of them can sample it.
+        use crate::backend::tty::foreign_buffer::{exporter_name, exporter_owner};
+        let gpus = self
+            .tty_backends
+            .iter()
+            .map(|(node, backend)| (*node, backend.driver.as_deref()))
+            .collect::<Vec<_>>();
+        let owner = exporter_name(&dmabuf).and_then(|exporter| exporter_owner(&exporter, &gpus));
+        dmabuf.set_node(owner);
+        let imported = match owner.and_then(|owner| self.tty_backends.get_mut(&owner)) {
+            Some(backend) => backend.renderer.import_dmabuf(&dmabuf, None).is_ok(),
+            None => {
+                let render_node = self.tty_render_node;
+                let mut backends = self.tty_backends.iter_mut().collect::<Vec<_>>();
+                backends.sort_by_key(|(node, _)| Some(**node) != render_node);
+                backends
+                    .into_iter()
+                    .any(|(_, backend)| backend.renderer.import_dmabuf(&dmabuf, None).is_ok())
+            }
+        };
 
         if imported || self.tty_backends.is_empty() {
             let _ = notifier.successful::<ShojiWM>();

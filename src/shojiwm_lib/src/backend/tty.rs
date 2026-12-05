@@ -1085,6 +1085,7 @@ type GbmDrmOutput = DrmOutput<
 >;
 
 mod feedback;
+pub(crate) mod foreign_buffer;
 mod headless;
 pub(crate) use headless::{attach_headless_output, detach_headless_output};
 
@@ -2700,6 +2701,8 @@ pub struct BackendData {
     /// this one copies the frame to the screen (`CrossGpuTarget`).
     pub composites: bool,
     pub(crate) kind: crate::backend::GpuKind,
+    /// The driver's name, as `/sys/class/drm/cardN/device/driver` gives it.
+    pub(crate) driver: Option<String>,
     surfaces: HashMap<crtc::Handle, SurfaceData>,
     /// The device's vblank event source. It holds a clone of the device fd, so closing the
     /// device has to remove it.
@@ -2970,26 +2973,11 @@ pub fn device_added(
         gbm.clone(),
         BufferObjectFlags::RENDERING | BufferObjectFlags::SCANOUT,
     );
-    // NodeFilter gates whether a client dmabuf is even considered for direct
-    // scanout (GbmFramebufferExporter::can_add_framebuffer). It compares the
-    // filter against the dmabuf's recorded source node — but smithay's
-    // zwp_linux_dmabuf import path hardcodes that node to `None`
-    // (wayland/dmabuf/dispatch.rs create_dmabuf(..., None)). So any
-    // `NodeFilter::Node(_)` — including the primary node we used before —
-    // never matches, silently disabling client direct scanout for every
-    // buffer (it always fell back to GL compositing with no reason).
-    //
-    // This exporter is per-GPU: `device_added` runs once per DRM node and each
-    // `BackendData` owns its own renderer/allocator/exporter, so this serves
-    // exactly the outputs driven by `node`. `NodeFilter::All` lets
-    // can_add_framebuffer return true for any client buffer and defers the real
-    // decision to `add_framebuffer`, which imports the dmabuf into THIS GPU's
-    // gbm device. Buffers this GPU cannot import (e.g. a foreign-GPU buffer with
-    // an incompatible modifier in a multi-GPU setup) fail there and fall back to
-    // GL compositing — no garbage, no crash, just no zero-copy for that buffer.
-    // (We cannot filter by source node precisely because smithay leaves it None,
-    // so "attempt and let the import decide" is the only workable policy.)
-    let exporter = GbmFramebufferExporter::new(gbm.clone(), NodeFilter::All);
+    // Only buffers this GPU allocated go onto its planes: `dmabuf_imported` names each
+    // buffer's exporting GPU as its node. Another GPU's buffer can import into this one's
+    // KMS and still be read wrong (NVIDIA misreads an Intel LINEAR pitch that is not a
+    // multiple of 32 bytes), so it is composited from its copy instead.
+    let exporter = GbmFramebufferExporter::new(gbm.clone(), NodeFilter::Node(node));
 
     let render_formats = renderer.egl_context().dmabuf_render_formats().clone();
     let drm_output_manager = DrmOutputManager::new(
@@ -3056,6 +3044,7 @@ pub fn device_added(
         supports_fp16,
         composites,
         kind,
+        driver: crate::backend::card_driver(path),
         surfaces: HashMap::new(),
         surface_reset_attempts: HashMap::new(),
         render_failures: HashMap::new(),
@@ -4168,7 +4157,7 @@ fn collect_client_buffers_for_hold(
     let hold_implicit_sync = !state.implicit_sync_trusted;
     use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
     use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1;
-    use smithay::wayland::compositor::{SurfaceData, TraversalAction, with_surface_tree_downward};
+    use smithay::wayland::compositor::SurfaceData;
     use std::cell::RefCell;
 
     let mut held = Vec::new();
@@ -4206,26 +4195,73 @@ fn collect_client_buffers_for_hold(
             held.push(buffer);
         }
     };
-    for window in windows {
-        window.with_surfaces(|_, states| hold(states));
+    for root in sampled_surface_roots(state, output, windows) {
+        root.with_surfaces(&mut hold);
     }
+    held
+}
+
+/// A surface tree a frame of an output can sample.
+enum SampledRoot {
+    Window(smithay::desktop::Window),
+    Layer(smithay::desktop::LayerSurface),
+    Tree(smithay::reexports::wayland_server::protocol::wl_surface::WlSurface),
+}
+
+impl SampledRoot {
+    fn with_surfaces(&self, visit: &mut dyn FnMut(&smithay::wayland::compositor::SurfaceData)) {
+        use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
+        match self {
+            Self::Window(window) => window.with_surfaces(|_, states| visit(states)),
+            Self::Layer(layer) => layer.with_surfaces(|_, states| visit(states)),
+            Self::Tree(root) => with_surface_tree_downward(
+                root,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |_, states, _| visit(states),
+                |_, _, _| true,
+            ),
+        }
+    }
+}
+
+/// Every surface tree `output`'s next frame can sample: `windows`, the windows a ready lock
+/// shows there, its layers, its lock surface, the cursor drawn on it and the drag icon.
+fn sampled_surface_roots(
+    state: &ShojiWM,
+    output: &Output,
+    windows: &[smithay::desktop::Window],
+) -> Vec<SampledRoot> {
+    let mut roots = windows
+        .iter()
+        .cloned()
+        .map(SampledRoot::Window)
+        .collect::<Vec<_>>();
     if state.session_lock_active
         && state
             .session_lock_surface_for_output(output)
             .as_ref()
             .is_some_and(crate::backend::lock_scene::locker_ready)
     {
-        for window in state.space.elements().filter(|window| {
-            !windows.contains(window)
-                && state.space.outputs_for_element(window).contains(output)
-                && crate::backend::lock_scene::window_selected(window)
-        }) {
-            window.with_surfaces(|_, states| hold(states));
-        }
+        roots.extend(
+            state
+                .space
+                .elements()
+                .filter(|window| {
+                    !windows.contains(window)
+                        && state.space.outputs_for_element(window).contains(output)
+                        && crate::backend::lock_scene::window_selected(window)
+                })
+                .cloned()
+                .map(SampledRoot::Window),
+        );
     }
-    for layer in layer_map_for_output(output).layers() {
-        layer.with_surfaces(|_, states| hold(states));
-    }
+    roots.extend(
+        layer_map_for_output(output)
+            .layers()
+            .cloned()
+            .map(SampledRoot::Layer),
+    );
     // The same test `render_surface` uses before drawing a client cursor; nothing is dispatched
     // between this and the render, so the pointer cannot move in between.
     let cursor_drawn_here = state.cursor_override.is_none()
@@ -4239,25 +4275,87 @@ fn collect_client_buffers_for_hold(
                     .get_pointer()
                     .is_some_and(|pointer| output_geo.to_f64().contains(pointer.current_location()))
             });
-    let roots = state
-        .session_lock_surface_for_output(output)
-        .map(|lock_surface| lock_surface.wl_surface().clone())
-        .into_iter()
-        .chain(match &state.cursor_status {
-            CursorImageStatus::Surface(surface) if cursor_drawn_here => Some(surface.clone()),
-            _ => None,
-        })
-        .chain(state.dnd.active_icon_surface().cloned());
-    for root in roots {
-        with_surface_tree_downward(
-            &root,
-            (),
-            |_, _, _| TraversalAction::DoChildren(()),
-            |_, states, _| hold(states),
-            |_, _, _| true,
+    roots.extend(
+        state
+            .session_lock_surface_for_output(output)
+            .map(|lock_surface| lock_surface.wl_surface().clone())
+            .into_iter()
+            .chain(match &state.cursor_status {
+                CursorImageStatus::Surface(surface) if cursor_drawn_here => Some(surface.clone()),
+                _ => None,
+            })
+            .chain(state.dnd.active_icon_surface().cloned())
+            .map(SampledRoot::Tree),
+    );
+    roots
+}
+
+/// Gives the GPU compositing `output` (`target`) a texture of its own for every buffer its
+/// next frame can sample that another GPU allocated and it cannot import exactly
+/// (`foreign_buffer`). Before the frame builds its elements, which then take that texture.
+/// A toplevel capture pending serves windows shown nowhere from this frame too.
+fn prepare_foreign_buffers(
+    state: &mut ShojiWM,
+    target: DrmNode,
+    output: &Output,
+    windows: &[smithay::desktop::Window],
+) {
+    if state.tty_backends.len() < 2 {
+        return;
+    }
+    let mut roots = sampled_surface_roots(state, output, windows);
+    if !state.image_copy_capture_pending.is_empty()
+        || !state.hyprland_toplevel_export_state.pending.is_empty()
+    {
+        roots.extend(
+            state
+                .space
+                .elements()
+                .filter(|window| state.space.outputs_for_element(window).is_empty())
+                .cloned()
+                .map(SampledRoot::Window),
         );
     }
-    held
+    prepare_foreign_roots(state, target, &roots, output.name().as_str());
+}
+
+fn prepare_foreign_roots(state: &mut ShojiWM, target: DrmNode, roots: &[SampledRoot], label: &str) {
+    use foreign_buffer::{Gpus, Prepared, Vendor, prepare_surface};
+    if state.tty_backends.len() < 2 {
+        return;
+    }
+    let mut target_backend = None;
+    let mut others = Vec::new();
+    for (node, backend) in state.tty_backends.iter_mut() {
+        let vendor = Vendor::of_driver(backend.driver.as_deref());
+        if *node == target {
+            target_backend = Some((vendor, &mut backend.renderer));
+        } else {
+            others.push((*node, vendor, &mut backend.renderer));
+        }
+    }
+    let Some((target_vendor, target_renderer)) = target_backend else {
+        return;
+    };
+    let mut gpus = Gpus {
+        target_node: target,
+        target_vendor,
+        target: target_renderer,
+        others,
+    };
+    let mut prepared = Prepared::default();
+    for root in roots {
+        root.with_surfaces(&mut |states| prepare_surface(&mut gpus, states, &mut prepared));
+    }
+    if prepared.copies != 0 || prepared.failures != 0 {
+        trace!(
+            output = label,
+            copies = prepared.copies,
+            failures = prepared.failures,
+            spent_us = prepared.spent.as_micros() as u64,
+            "copied client buffers from another GPU",
+        );
+    }
 }
 
 fn frame_finish(
@@ -6531,8 +6629,8 @@ fn render_surface_frame(
     // cannot land in between: the loop is single-threaded). Stored on the surface once the
     // frame is actually submitted; see `SurfaceData::held_client_buffers`.
     crate::backend::lock_scene::apply_pending();
-    let held_client_buffers = if composition_all_windows.is_empty() {
-        collect_client_buffers_for_hold(state, &output, &windows_top_to_bottom_for_output)
+    let sampled_windows = if composition_all_windows.is_empty() {
+        windows_top_to_bottom_for_output.clone()
     } else {
         // Windows the plan picks by id are sampled too, possibly hidden ones.
         let selected = composition_plan.selected_window_ids();
@@ -6550,8 +6648,14 @@ fn render_surface_frame(
                 })
                 .cloned(),
         );
-        collect_client_buffers_for_hold(state, &output, &windows)
+        windows
     };
+    let held_client_buffers = collect_client_buffers_for_hold(state, &output, &sampled_windows);
+    {
+        timescope::scope!("tty foreign buffer copies");
+        let target = compositing_node(state, node, crtc);
+        prepare_foreign_buffers(state, target, &output, &sampled_windows);
+    }
     let captured_blink_damage = {
         timescope::scope!("tty render mutable section");
         let window_source_damage_snapshot = state.window_source_damage.clone();
@@ -13555,6 +13659,12 @@ pub(crate) fn capture_live_snapshot_for_close(
     };
     let context = state.tty_backends[&backend_node].renderer.context_id();
     state.activate_window_snapshots(&context);
+    prepare_foreign_roots(
+        state,
+        backend_node,
+        &[SampledRoot::Window(window.clone())],
+        &output_name,
+    );
 
     let ShojiWM {
         tty_backends,
