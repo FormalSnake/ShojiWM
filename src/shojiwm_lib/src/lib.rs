@@ -72,6 +72,7 @@ pub mod touch;
 pub mod virtual_input;
 pub mod virtual_keyboard;
 pub mod window_decoration;
+pub mod window_outputs;
 pub mod wlr_foreign_toplevel;
 pub mod workspace_manager;
 pub mod xdg_toplevel_tag;

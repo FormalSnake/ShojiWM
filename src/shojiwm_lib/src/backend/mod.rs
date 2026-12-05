@@ -501,6 +501,7 @@ pub fn run_tty_udev(
             ran_pre_render_maintenance = true;
             let window_count_before_refresh = state.space.elements().count();
             state.space.refresh();
+            state.apply_declared_window_outputs();
             let window_count_after_refresh = state.space.elements().count();
             if window_count_after_refresh != window_count_before_refresh {
                 state.schedule_redraw();
