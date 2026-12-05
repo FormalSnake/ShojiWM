@@ -386,6 +386,16 @@ pub struct ShojiWM {
         HashMap<String, smithay::backend::renderer::damage::OutputDamageTracker>,
     pub closing_window_snapshots: HashMap<String, ClosingWindowSnapshot>,
     pub snapshot_dirty_window_ids: HashSet<String>,
+    /// The GL context the five snapshot maps above belong to. Every GPU's renderer keeps its
+    /// own (a window on outputs of two GPUs has a snapshot on each); the others' wait in
+    /// `parked_window_snapshots`. See `activate_window_snapshots`.
+    pub window_snapshots_context: Option<
+        smithay::backend::renderer::ContextId<smithay::backend::renderer::gles::GlesTexture>,
+    >,
+    pub parked_window_snapshots: Vec<(
+        smithay::backend::renderer::ContextId<smithay::backend::renderer::gles::GlesTexture>,
+        crate::backend::snapshot::ParkedWindowSnapshots,
+    )>,
     pub transform_snapshot_window_ids: HashSet<String>,
     pub window_commit_times: HashMap<Window, std::time::Duration>,
     pub scene_generation: u64,
@@ -2055,6 +2065,8 @@ impl ShojiWM {
             complete_window_snapshot_trackers: HashMap::new(),
             closing_window_snapshots: HashMap::new(),
             snapshot_dirty_window_ids: HashSet::new(),
+            window_snapshots_context: None,
+            parked_window_snapshots: Vec::new(),
             transform_snapshot_window_ids: HashSet::new(),
             window_commit_times: HashMap::new(),
             scene_generation: 0,

@@ -887,6 +887,7 @@ impl CompositorHandler for ShojiWM {
             }
             if self.window_allows_render(&window) || self.window_drawn_by_composition(&window) {
                 self.snapshot_dirty_window_ids.insert(snapshot.id.clone());
+                self.mark_parked_window_snapshots_dirty(&snapshot.id);
                 self.window_source_damage
                     .extend(
                         source_damage

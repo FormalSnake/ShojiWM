@@ -5511,6 +5511,23 @@ fn note_render_surface_skipped(
     }
 }
 
+/// The GPU whose renderer composites the output on `node`'s `crtc`: its own, unless the
+/// output is a `CrossGpuTarget` drawn by the render GPU.
+fn compositing_node(state: &ShojiWM, node: DrmNode, crtc: crtc::Handle) -> DrmNode {
+    state
+        .tty_render_node
+        .filter(|render_node| {
+            *render_node != node
+                && state.tty_backends.contains_key(render_node)
+                && state
+                    .tty_backends
+                    .get(&node)
+                    .and_then(|backend| backend.surfaces.get(&crtc))
+                    .is_some_and(|surface| surface.cross_gpu.is_some())
+        })
+        .unwrap_or(node)
+}
+
 fn render_surface(
     state: &mut ShojiWM,
     loop_handle: &LoopHandle<'_, ShojiWM>,
@@ -5518,6 +5535,13 @@ fn render_surface(
     crtc: crtc::Handle,
 ) -> Result<RenderSurfaceOutcome, Box<dyn std::error::Error>> {
     let frame_started_at = Instant::now();
+    if let Some(backend) = state
+        .tty_backends
+        .get(&compositing_node(state, node, crtc))
+    {
+        let context = backend.renderer.context_id();
+        state.activate_window_snapshots(&context);
+    }
     // Latency diagnostic (`SHOJI_LATENCY_TRACE`): anchor pair for the input-to-photon
     // measurement. Both readings are CLOCK_MONOTONIC, so a later `Instant`
     // delta added to the monotonic anchor gives a monotonic timestamp that is
@@ -5969,8 +5993,8 @@ fn render_surface(
             ..
         } = state;
 
-        // The scene is built and rendered by the GPU clients render with; for an output of
-        // another GPU that one only puts the result on screen (see `CrossGpuTarget`).
+        // An output's scene is built and rendered by its own GPU, unless it is a
+        // `CrossGpuTarget`: then the render GPU builds it and this one only puts it on screen.
         let cross_gpu_render_node = tty_render_node.filter(|render_node| {
             *render_node != node
                 && tty_backends.contains_key(render_node)
@@ -12794,24 +12818,25 @@ pub(crate) fn capture_live_snapshot_for_close(
     };
     let output_name = output.name();
     let scale = Scale::from(output.current_scale().fractional_scale());
-    // Every output's scene is rendered on the GPU clients render with (outputs of other GPUs
-    // through `CrossGpuTarget`), so its snapshots are taken there too.
+    // Taken by the renderer that composites the output, the one that draws the close there.
     let backend_node = state
-        .tty_render_node
-        .filter(|node| state.tty_backends.contains_key(node))
-        .or_else(|| {
-            state.tty_backends.iter().find_map(|(node, backend)| {
-                backend
-                    .surfaces
-                    .values()
-                    .any(|surface| surface.output.name() == output_name)
-                    .then_some(*node)
-            })
+        .tty_backends
+        .iter()
+        .find_map(|(node, backend)| {
+            backend
+                .surfaces
+                .iter()
+                .find(|(_, surface)| surface.output.name() == output_name)
+                .map(|(crtc, _)| compositing_node(state, *node, *crtc))
         })
+        .or(state.tty_render_node)
+        .filter(|node| state.tty_backends.contains_key(node))
         .or_else(|| state.tty_backends.keys().next().copied());
     let Some(backend_node) = backend_node else {
         return Ok(false);
     };
+    let context = state.tty_backends[&backend_node].renderer.context_id();
+    state.activate_window_snapshots(&context);
 
     let ShojiWM {
         tty_backends,
@@ -13247,8 +13272,10 @@ fn closing_root_surface_source_elements(
     visual: WindowVisualState,
 ) -> Vec<TtyRenderElements> {
     // Render the frozen client-area snapshot as the window content.
-    if let Some(element) =
-        snapshot::live_snapshot_element(renderer, &snapshot.live, output_geo, scale, visual.opacity)
+    // A GPU that never drew the window has no snapshot of it and shows none of the close.
+    if let Some(live) = snapshot.live_for(&renderer.context_id())
+        && let Some(element) =
+            snapshot::live_snapshot_element(renderer, &live, output_geo, scale, visual.opacity)
         && let Ok(transformed) = transform_snapshot_elements(vec![element], visual)
     {
         return transformed;
@@ -14033,6 +14060,7 @@ pub fn device_removed(state: &mut ShojiWM, node: DrmNode) {
     if let Some(backend) = state.tty_backends.remove(&node) {
         state.loop_handle.remove(backend.drm_events);
         crate::backend::shader_effect::forget_renderer_gl_names(&backend.renderer);
+        state.forget_window_snapshots_of(&backend.renderer.context_id());
     }
     state.notify_runtime_outputs_changed();
     info!(?node, "removed tty drm device");

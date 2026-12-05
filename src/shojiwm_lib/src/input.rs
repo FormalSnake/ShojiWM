@@ -3260,6 +3260,7 @@ impl ShojiWM {
                     .remove(&runtime_action.window_id);
                 self.snapshot_dirty_window_ids
                     .remove(&runtime_action.window_id);
+                self.forget_parked_window_snapshots(&runtime_action.window_id);
                 let _ = self.config_runtime.window_closed(&runtime_action.window_id);
                 self.runtime_dirty_window_ids
                     .remove(&runtime_action.window_id);

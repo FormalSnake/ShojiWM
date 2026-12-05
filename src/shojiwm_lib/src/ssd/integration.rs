@@ -1579,27 +1579,27 @@ impl ShojiWM {
         // decoration elements). Clean it up but don't use it.
         self.complete_window_snapshots.remove(window_id);
         self.complete_window_snapshot_trackers.remove(window_id);
-        let live_snapshot = self.live_window_snapshots.remove(window_id);
-        let Some(mut live_snapshot) = live_snapshot else {
+        let mut live_snapshots = self.take_window_live_snapshots(window_id);
+        if live_snapshots.is_empty() {
             self.live_window_snapshot_trackers.remove(window_id);
             return Ok(false);
-        };
-        crate::backend::snapshot::retarget_snapshot_rect(
-            &mut live_snapshot,
-            decoration.client_rect,
-        );
+        }
+        for live_snapshot in &mut live_snapshots {
+            crate::backend::snapshot::retarget_snapshot_rect(live_snapshot, decoration.client_rect);
+        }
 
         self.sync_runtime_display_state();
         let invocation = self.config_runtime.start_close(window_id, now_ms)?;
         self.drain_runtime_host_messages();
         if !invocation.invoked {
-            self.live_window_snapshots
-                .insert(window_id.to_string(), live_snapshot);
+            self.restore_window_live_snapshots(window_id, live_snapshots);
             // Other windows' changes came with it.
             self.apply_runtime_handler_mutation(invocation);
             return Ok(false);
         }
         self.live_window_snapshot_trackers.remove(window_id);
+        self.forget_parked_window_snapshots(window_id);
+        let live_snapshot = live_snapshots.remove(0);
 
         // Derive the watchdog deadline from the close-animation duration the
         // config declared (`window.setCloseAnimationDuration`). ×2 plus a
@@ -1625,6 +1625,7 @@ impl ShojiWM {
             crate::backend::snapshot::ClosingWindowSnapshot {
                 window_id: window_id.to_string(),
                 live: live_snapshot,
+                other_gpus: live_snapshots,
                 decoration: {
                     let mut decoration = decoration.clone();
                     // Closing snapshots render their client content from the
@@ -2749,6 +2750,7 @@ impl ShojiWM {
         self.snapshot_dirty_window_ids.remove(window_id);
         self.live_window_snapshots.remove(window_id);
         self.live_window_snapshot_trackers.remove(window_id);
+        self.forget_parked_window_snapshots(window_id);
         if let Some(rect) = damage {
             self.pending_decoration_damage.push(rect);
         }
@@ -5609,6 +5611,7 @@ impl ShojiWM {
                 desired_root.height,
             ));
             if size_changed || subpixel_size_changed {
+                self.mark_parked_window_snapshots_dirty(&window_id);
                 self.snapshot_dirty_window_ids.insert(window_id);
             }
             self.window_scene_generation = self.window_scene_generation.wrapping_add(1);
