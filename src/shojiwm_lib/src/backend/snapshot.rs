@@ -151,6 +151,28 @@ impl crate::state::ShojiWM {
         }
     }
 
+    /// Drops a window's live snapshot, and its tracker, in every context.
+    pub fn forget_live_window_snapshots(&mut self, window_id: &str) {
+        self.live_window_snapshots.remove(window_id);
+        self.live_window_snapshot_trackers.remove(window_id);
+        for (_, parked) in &mut self.parked_window_snapshots {
+            parked.live.remove(window_id);
+            parked.live_trackers.remove(window_id);
+        }
+    }
+
+    /// Every context's live and complete window snapshots.
+    pub fn all_window_snapshots(&self) -> impl Iterator<Item = &LiveWindowSnapshot> {
+        self.live_window_snapshots
+            .values()
+            .chain(self.complete_window_snapshots.values())
+            .chain(
+                self.parked_window_snapshots
+                    .iter()
+                    .flat_map(|(_, parked)| parked.live.values().chain(parked.complete.values())),
+            )
+    }
+
     /// Marks a window's snapshots stale on the parked contexts too; callers mark the active
     /// ones.
     pub fn mark_parked_window_snapshots_dirty(&mut self, window_id: &str) {

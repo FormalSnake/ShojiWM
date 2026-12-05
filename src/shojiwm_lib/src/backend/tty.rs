@@ -801,8 +801,7 @@ fn release_undrawn_caches(state: &mut ShojiWM, grace: Duration, only: Option<&st
                 // A closing window's copy has moved to `closing_window_snapshots`; whatever
                 // is under its id now belongs to the animation.
                 if !state.closing_window_snapshots.contains_key(window_id) {
-                    state.live_window_snapshots.remove(window_id);
-                    state.live_window_snapshot_trackers.remove(window_id);
+                    state.forget_live_window_snapshots(window_id);
                 }
             }
         }
@@ -877,14 +876,12 @@ fn gpu_memory_report(state: &mut ShojiWM) -> crate::backend::gpu_memory::MemoryR
         }
     }
     report.snapshot_bytes = state
-        .live_window_snapshots
-        .values()
-        .chain(state.complete_window_snapshots.values())
+        .all_window_snapshots()
         .chain(
             state
                 .closing_window_snapshots
                 .values()
-                .map(|closing| &closing.live),
+                .flat_map(|closing| std::iter::once(&closing.live).chain(&closing.other_gpus)),
         )
         .map(|snapshot| texture_bytes(&snapshot.texture))
         .sum();
@@ -2067,32 +2064,16 @@ fn render_cross_gpu_frame<E: RenderElement<GlesRenderer>>(
     clear_color: Color32F,
     frame_flags: FrameFlags,
 ) -> Result<TtyRenderFrameResult, Box<dyn std::error::Error>> {
-    let prepared = prepare_cross_gpu_frame(
+    // A failure goes to `render_surface` like any failed frame: reported as an empty frame,
+    // it would count as the lock shown while the screen still holds the frame before it.
+    let (element, states) = prepare_cross_gpu_frame(
         target,
         renderer,
         scanout_renderer,
         output,
         elements,
         clear_color,
-    );
-    let (element, states) = match prepared {
-        Ok(prepared) => prepared,
-        Err(err) => {
-            // A frame lost, not the session: nothing went to the kernel yet.
-            warn!(output = %output.name(), ?err, "failed to render the cross-gpu frame");
-            return Ok(TtyRenderFrameResult {
-                is_empty: true,
-                primary_scanout: false,
-                primary_plane_kind: "cross-gpu",
-                overlay_plane_count: 0,
-                overlay_details: Vec::new(),
-                cursor_plane_assigned: false,
-                states: RenderElementStates {
-                    states: Default::default(),
-                },
-            });
-        }
-    };
+    )?;
     // The cursor is in the frame already; nothing of a client can go on a plane of this GPU.
     let frame_flags = frame_flags
         .difference(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)
@@ -5976,8 +5957,10 @@ fn render_surface(
         && surface.lock_blank_requested
         && !surface.powered_off
     {
-        if !surface.power_cleared {
-            // Switched off once the flip in flight completes (`frame_finish`).
+        if !crate::backend::lock_blank::power_on_for_next_frame(
+            surface.power_cleared,
+            surface.allocation_retry.blocks_redraw(),
+        ) {
             return Ok(RenderSurfaceOutcome::Skipped);
         }
         // The next frame is drawn under the lock, or after it; either may show.
@@ -6055,6 +6038,16 @@ fn blank_until_lock_shows(state: &mut ShojiWM, node: DrmNode, crtc: crtc::Handle
     else {
         return;
     };
+    blank_surface_until_lock_shows(surface, locked, lock_generation, session_active, now);
+}
+
+fn blank_surface_until_lock_shows(
+    surface: &mut SurfaceData,
+    locked: bool,
+    lock_generation: u64,
+    session_active: bool,
+    now: bool,
+) {
     let lock_shown = surface.lock_shown_generation == lock_generation;
     if surface.powered_off || !crate::backend::lock_blank::blank_after_failure(locked, lock_shown) {
         return;
@@ -6127,6 +6120,7 @@ fn render_surface_frame(
     crtc: crtc::Handle,
 ) -> Result<RenderSurfaceOutcome, Box<dyn std::error::Error>> {
     let frame_started_at = Instant::now();
+    let (locked, lock_generation) = (state.session_lock_active, state.session_lock_generation);
     if let Some(backend) = state
         .tty_backends
         .get(&compositing_node(state, node, crtc))
@@ -7672,6 +7666,13 @@ fn render_surface_frame(
                     ?err,
                     "tty swapchain allocation failed; dropping the frame and retrying",
                 );
+                blank_surface_until_lock_shows(
+                    surface,
+                    locked,
+                    lock_generation,
+                    *tty_session_active,
+                    false,
+                );
                 handle_allocation_failure(surface, loop_handle, node, crtc);
                 return Ok(RenderSurfaceOutcome::Skipped);
             }
@@ -7939,19 +7940,36 @@ fn render_surface_frame(
         // Only to surfaces whose primary output this is: a window across outputs of two GPUs
         // would otherwise be sent both outputs' feedback in turn. A window this GPU could not
         // import has no primary output, as nothing of it was drawn; it goes by where it is, so
-        // it is still told to reallocate.
+        // it is still told to reallocate, unless its config placed it on other outputs.
+        let output_names = state
+            .space
+            .outputs()
+            .map(|output| output.name())
+            .collect::<Vec<_>>();
         for window in state.space.elements_for_output(&output) {
-            let centred_here = state
-                .space
-                .element_geometry(window)
-                .zip(state.space.output_geometry(&output))
-                .is_some_and(|(window_geometry, output_geometry)| {
-                    output_geometry.contains(
-                        window_geometry.loc
-                            + Point::from((window_geometry.size.w / 2, window_geometry.size.h / 2)),
-                    )
-                })
-                .then(|| output.clone());
+            let declared = state
+                .window_decorations
+                .get(window)
+                .and_then(|decoration| decoration.managed_window.visible_outputs.as_deref());
+            let centred_here = (crate::window_outputs::declared_entry(
+                declared,
+                &output_names,
+                &output.name(),
+            ) != Some(false)
+                && state
+                    .space
+                    .element_geometry(window)
+                    .zip(state.space.output_geometry(&output))
+                    .is_some_and(|(window_geometry, output_geometry)| {
+                        output_geometry.contains(
+                            window_geometry.loc
+                                + Point::from((
+                                    window_geometry.size.w / 2,
+                                    window_geometry.size.h / 2,
+                                )),
+                        )
+                    }))
+            .then(|| output.clone());
             window.send_dmabuf_feedback(
                 &output,
                 |surface, states| {
@@ -7961,13 +7979,16 @@ fn render_surface_frame(
                 |_, _| &dmabuf_feedback,
             );
         }
+        // Layer and lock surfaces are on this output alone. One this GPU could not import was
+        // never drawn, so it has no primary output, and only this feedback tells it to
+        // reallocate.
         for layer in layer_map_for_output(&output)
             .layers()
             .filter(|layer| crate::backend::window::layer_surface_is_mapped(layer))
         {
             layer.send_dmabuf_feedback(
                 &output,
-                smithay::desktop::utils::surface_primary_scanout_output,
+                |_, _| Some(output.clone()),
                 |_, _| &dmabuf_feedback,
             );
         }
@@ -7975,7 +7996,7 @@ fn render_surface_frame(
             send_dmabuf_feedback_surface_tree(
                 lock_surface.wl_surface(),
                 &output,
-                smithay::desktop::utils::surface_primary_scanout_output,
+                |_, _| Some(output.clone()),
                 |_, _| &dmabuf_feedback,
             );
         }
@@ -14530,6 +14551,7 @@ fn connector_connected(
 pub(crate) fn forget_output(state: &mut ShojiWM, output: &Output) {
     let output_name = output.name();
     crate::client_gpu::forget_output(&output_name);
+    crate::backend::gpu_memory::forget_output(&output_name);
     state.forget_output_gamma(output);
     state.output_color.remove(&output_name);
     state.space.unmap_output(output);
@@ -14564,13 +14586,16 @@ fn connector_disconnected(
         connector.interface().as_str(),
         connector.interface_id()
     );
+    let compositing = compositing_node(state, node, crtc);
+    if let Some(compositing) = state.tty_backends.get_mut(&compositing) {
+        crate::backend::motion_blur::forget_copies(&mut compositing.renderer);
+    }
     let Some(backend) = state.tty_backends.get_mut(&node) else {
         return;
     };
     let Some(surface) = backend.surfaces.remove(&crtc) else {
         return;
     };
-    crate::backend::motion_blur::forget_copies(&mut backend.renderer);
     if let Some(color_state) = state.output_color.remove(&output_name)
         && let Some(blob) = color_state.hdr_metadata_blob
     {

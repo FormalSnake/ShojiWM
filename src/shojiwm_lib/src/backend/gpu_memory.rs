@@ -142,6 +142,17 @@ impl DrawLedger {
             .collect()
     }
 
+    /// `output` was disconnected or retired: it builds no frame that could leave
+    /// what it drew last out, so that goes idle now. Its frame count is kept, as
+    /// an output connected again at once under the same name stamps on from it.
+    pub fn forget_output(&mut self, output: &str) {
+        for entry in self.uses.values_mut() {
+            if entry.output == output {
+                entry.frame = 0;
+            }
+        }
+    }
+
     /// The caches last drawn on `output`.
     pub fn on_output<'a>(
         &'a self,
@@ -168,6 +179,10 @@ pub fn note_drawn(key: &str, output: &str, owner: impl FnOnce() -> CacheOwner) {
 
 pub fn take_idle(now: Instant, grace: Duration, only: Option<&str>) -> Vec<(String, CacheOwner)> {
     LEDGER.with(|ledger| ledger.borrow_mut().take_idle(now, grace, only))
+}
+
+pub fn forget_output(output: &str) {
+    LEDGER.with(|ledger| ledger.borrow_mut().forget_output(output));
 }
 
 pub fn with_ledger<R>(f: impl FnOnce(&DrawLedger) -> R) -> R {
@@ -387,6 +402,37 @@ mod tests {
             ledger
                 .take_idle(start + IDLE_GRACE * 2, IDLE_GRACE, None)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_disconnected_output_leaves_its_caches_idle_and_a_reconnect_draws_them_again() {
+        let start = Instant::now();
+        let mut ledger = DrawLedger::default();
+        for _ in 0..5 {
+            ledger.begin_frame("DP-1", start);
+        }
+        ledger.drawn("gone", "DP-1", || window("gone"));
+        ledger.drawn("back", "DP-1", || window("back"));
+        ledger.forget_output("DP-1");
+        // Connected again at once: its next frame draws one of them.
+        ledger.begin_frame("DP-1", start + Duration::from_millis(16));
+        ledger.drawn("back", "DP-1", || window("back"));
+        let taken = ledger.take_idle(start + IDLE_GRACE * 2, IDLE_GRACE, None);
+        assert_eq!(keys(&taken), ["gone"]);
+    }
+
+    #[test]
+    fn a_disconnected_output_that_never_comes_back_frees_what_it_drew() {
+        let start = Instant::now();
+        let mut ledger = DrawLedger::default();
+        ledger.begin_frame("HDMI-A-1", start);
+        ledger.drawn("a", "HDMI-A-1", || window("a"));
+        assert!(ledger.take_idle(start + IDLE_GRACE, IDLE_GRACE, None).is_empty());
+        ledger.forget_output("HDMI-A-1");
+        assert_eq!(
+            keys(&ledger.take_idle(start + IDLE_GRACE, IDLE_GRACE, None)),
+            ["a"]
         );
     }
 

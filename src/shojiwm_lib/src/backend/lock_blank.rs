@@ -17,6 +17,14 @@ pub fn shows_only_the_lock(cleared: bool, shown_generation: u64, generation: u64
     cleared || shown_generation == generation
 }
 
+/// Whether an output switched off for the lock goes back on for the next frame. Not
+/// before the flip in flight completes (`frame_finish` switches it off), and not while
+/// the swapchain allocation retry skips its frames: switched on with no frame to show,
+/// it would stop counting as dark for the locker.
+pub fn power_on_for_next_frame(cleared: bool, redraw_blocked: bool) -> bool {
+    cleared && !redraw_blocked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -31,6 +39,13 @@ mod tests {
         assert!(!blank_after_failure(true, true));
         assert!(!blank_after_failure(false, false));
         assert!(!blank_after_failure(false, true));
+    }
+
+    #[test]
+    fn a_blanked_output_stays_off_until_it_can_draw_a_frame() {
+        assert!(power_on_for_next_frame(true, false));
+        assert!(!power_on_for_next_frame(true, true));
+        assert!(!power_on_for_next_frame(false, false));
     }
 
     #[test]
