@@ -54,10 +54,7 @@ use smithay::{
         drm::control::{ModeTypeFlags, connector, crtc},
         gbm::{BufferObjectFlags, Device, Format},
         rustix::fs::OFlags,
-        wayland_protocols::wp::{
-            linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
-            presentation_time::server::wp_presentation_feedback,
-        },
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         wayland_server::Resource,
     },
     render_elements,
@@ -1090,6 +1087,7 @@ type GbmDrmOutput = DrmOutput<
     DrmDeviceFd,
 >;
 
+mod feedback;
 mod headless;
 pub(crate) use headless::{attach_headless_output, detach_headless_output};
 
@@ -1852,20 +1850,16 @@ struct SurfaceData {
     /// The lock generation of a frame drawn under the lock and queued, until it presents.
     lock_frame_generation: Option<u64>,
     dmabuf_feedback: SurfaceDmabufFeedback,
-    /// Set when this output hangs off another GPU than the one clients render with; see
-    /// `CrossGpuTarget`.
+    /// Set when this output's GPU cannot composite; see `CrossGpuTarget`.
     cross_gpu: Option<CrossGpuTarget>,
 }
 
-/// Frames for an output driven by a secondary GPU (on a hybrid laptop, a monitor on the dGPU's
-/// port while clients render on the iGPU).
+/// Frames for an output of a GPU that cannot composite (see `BackendData::composites`).
 ///
-/// That GPU cannot sample the client buffers: they are laid out (modifiers) for the GPU that
-/// rendered them, and the NVIDIA driver rejects them outright, which left every window black.
-/// So the frame is rendered on the render GPU like any other output's, into a LINEAR buffer,
-/// and the secondary GPU only draws that one buffer into its own framebuffer. LINEAR is the
-/// layout every GPU can import (NVIDIA as an external-only texture). It is also why all of the
-/// effect and snapshot machinery keeps running on a single renderer.
+/// The frame is rendered on the GPU clients render with, into a LINEAR buffer, and the
+/// output's GPU only draws that one buffer into its own framebuffer. LINEAR is the layout
+/// every GPU can import (NVIDIA as an external-only texture). Nothing of a client can go on a
+/// plane of the output's GPU then.
 struct CrossGpuTarget {
     swapchain: smithay::backend::allocator::Swapchain<GbmAllocator<DrmDeviceFd>>,
     size: Size<i32, Buffer>,
@@ -2720,6 +2714,11 @@ pub struct BackendData {
     /// This GPU can render into fp16 targets (probed once at device_added);
     /// gates HDR10 output modes, which need the fp16 intermediate.
     pub supports_fp16: bool,
+    /// This GPU's renderer composites its own outputs. When it cannot (no offscreen render
+    /// target, or `SHOJI_CROSS_GPU_COMPOSITING=1`), the GPU clients render with draws them and
+    /// this one copies the frame to the screen (`CrossGpuTarget`).
+    pub composites: bool,
+    pub(crate) kind: crate::backend::GpuKind,
     surfaces: HashMap<crtc::Handle, SurfaceData>,
     /// The device's vblank event source. It holds a clone of the device fd, so closing the
     /// device has to remove it.
@@ -2729,6 +2728,27 @@ pub struct BackendData {
     /// kernel keeps rejecting must not turn into an endless reset loop.
     surface_reset_attempts: HashMap<crtc::Handle, (Instant, u32)>,
     render_failures: HashMap<crtc::Handle, crate::backend::render_failure::FailureRun>,
+}
+
+fn probe_offscreen_render_support(renderer: &mut GlesRenderer) -> bool {
+    let size = Size::<i32, Buffer>::from((16, 16));
+    let rendered = Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, size)
+        .map_err(|error| error.to_string())
+        .and_then(|mut texture| {
+            let mut framebuffer = renderer.bind(&mut texture).map_err(|e| e.to_string())?;
+            let mut frame = renderer
+                .render(&mut framebuffer, Size::from((16, 16)), Transform::Normal)
+                .map_err(|e| e.to_string())?;
+            use smithay::backend::renderer::Frame;
+            frame
+                .clear(Color32F::TRANSPARENT, &[Rectangle::from_size(Size::from((16, 16)))])
+                .map_err(|e| e.to_string())?;
+            frame.finish().map(|_| ()).map_err(|e| e.to_string())
+        });
+    if let Err(error) = &rendered {
+        warn!(%error, "gpu cannot render offscreen");
+    }
+    rendered.is_ok()
 }
 
 fn driver_load_error(path: &Path, step: &str, error: &dyn std::fmt::Display) -> std::io::Error {
@@ -2843,7 +2863,15 @@ pub fn device_added(
         }
     }
     state.shm_state.update_formats(renderer.shm_formats());
-    if state.dmabuf_global.is_none() {
+    let kind = crate::backend::GpuKind::of_card(path);
+    let game_global = state.dmabuf_global.is_some()
+        && state.game_dmabuf_global.is_none()
+        && kind == crate::backend::GpuKind::Discrete
+        && state
+            .tty_render_node
+            .and_then(|render_node| state.tty_backends.get(&render_node))
+            .is_some_and(|render_backend| render_backend.kind != kind);
+    if state.dmabuf_global.is_none() || game_global {
         let all_formats = renderer.dmabuf_formats();
         // PipeWire/OBS consume DMA-BUF much faster from uncompressed buffers.
         // When the Intel render-compressed modifier is selected by the
@@ -2880,15 +2908,44 @@ pub fn device_added(
         let default_feedback = DmabufFeedbackBuilder::new(node.dev_id(), formats)
             .build()
             .unwrap();
+        let serves = if game_global {
+            crate::client_gpu::ClientGpu::Game
+        } else {
+            crate::client_gpu::ClientGpu::Default
+        };
+        let game_global_up = state.game_dmabuf_global_up.clone();
         let global = state
             .dmabuf_state
-            .create_global_with_default_feedback::<ShojiWM>(
+            .create_global_with_filter_and_default_feedback::<ShojiWM, _>(
                 &state.display_handle,
                 &default_feedback,
+                move |client| {
+                    let Some(client) = client.get_data::<crate::state::ClientState>() else {
+                        return serves == crate::client_gpu::ClientGpu::Default;
+                    };
+                    let gpu = client.gpu();
+                    let visible = crate::client_gpu::global_visible(
+                        serves,
+                        gpu.class,
+                        game_global_up.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                    if visible {
+                        gpu.global.record(serves);
+                    }
+                    visible
+                },
             );
-        state.dmabuf_global = Some(global);
-        state.tty_render_node = Some(node);
-        info!(?node, "initialized linux-dmabuf global");
+        if game_global {
+            state.game_dmabuf_global = Some((node, global));
+            state
+                .game_dmabuf_global_up
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            info!(?node, "initialized the games' linux-dmabuf global");
+        } else {
+            state.dmabuf_global = Some(global);
+            state.tty_render_node = Some(node);
+            info!(?node, "initialized linux-dmabuf global");
+        }
     }
     // Explicit sync (`linux-drm-syncobj-v1`), on the same (primary) node as the dmabuf global.
     // The commit hook in `handlers/compositor.rs` blocks a commit on its acquire point, which
@@ -2965,6 +3022,9 @@ pub fn device_added(
 
     let supports_fp16 = crate::backend::hdr_pipeline::probe_fp16_render_support(&mut renderer);
     info!(?node, supports_fp16, "probed fp16 render target support");
+    let composites = !crate::env_flag!("SHOJI_CROSS_GPU_COMPOSITING")
+        && probe_offscreen_render_support(&mut renderer);
+    info!(?node, composites, "probed whether the gpu composites its own outputs");
 
     let drm_loop_handle = loop_handle.clone();
     let drm_events = loop_handle.insert_source(drm_events, move |event, metadata, state| {
@@ -3013,6 +3073,8 @@ pub fn device_added(
         renderer,
         gbm,
         supports_fp16,
+        composites,
+        kind,
         surfaces: HashMap::new(),
         surface_reset_attempts: HashMap::new(),
         render_failures: HashMap::new(),
@@ -3020,6 +3082,25 @@ pub fn device_added(
     };
     state.tty_backends.insert(node, backend);
     info!(?node, "drm backend stored in state");
+    let role = if state.tty_render_node == Some(node) {
+        "client-default"
+    } else if state
+        .game_dmabuf_global
+        .as_ref()
+        .is_some_and(|(game_node, _)| *game_node == node)
+    {
+        "games"
+    } else {
+        "outputs only"
+    };
+    let driver = crate::backend::card_driver(path).unwrap_or_else(|| "unknown".into());
+    info!(?node, %driver, ?kind, role, composites, "gpu");
+    crate::client_gpu::publish_gpu(crate::client_gpu::GpuEntry {
+        node: format!("{node}"),
+        driver,
+        role: role.into(),
+        composites,
+    });
 
     let backend = state.tty_backends.get_mut(&node).unwrap();
     let scan_result = backend
@@ -5848,6 +5929,34 @@ fn note_render_surface_skipped(
     }
 }
 
+/// The GPU whose renderer composites the output on `node`'s `crtc`: its own, unless the
+/// output is a `CrossGpuTarget` drawn by the render GPU.
+fn compositing_node(state: &ShojiWM, node: DrmNode, crtc: crtc::Handle) -> DrmNode {
+    state
+        .tty_render_node
+        .filter(|render_node| {
+            *render_node != node
+                && state.tty_backends.contains_key(render_node)
+                && state
+                    .tty_backends
+                    .get(&node)
+                    .and_then(|backend| backend.surfaces.get(&crtc))
+                    .is_some_and(|surface| surface.cross_gpu.is_some())
+        })
+        .unwrap_or(node)
+}
+
+/// The GPU compositing the output named `output_name`.
+pub(crate) fn output_compositing_node(state: &ShojiWM, output_name: &str) -> Option<DrmNode> {
+    state.tty_backends.iter().find_map(|(node, backend)| {
+        backend
+            .surfaces
+            .iter()
+            .find(|(_, surface)| surface.output.name() == output_name)
+            .map(|(crtc, _)| compositing_node(state, *node, *crtc))
+    })
+}
+
 /// A frame that fails to render or panics is dropped and retried, and an output
 /// whose frames keep failing is retired (`retire_surface`): neither ends the
 /// session. Errors the config caused still reach `render_if_needed`'s caller,
@@ -6018,6 +6127,13 @@ fn render_surface_frame(
     crtc: crtc::Handle,
 ) -> Result<RenderSurfaceOutcome, Box<dyn std::error::Error>> {
     let frame_started_at = Instant::now();
+    if let Some(backend) = state
+        .tty_backends
+        .get(&compositing_node(state, node, crtc))
+    {
+        let context = backend.renderer.context_id();
+        state.activate_window_snapshots(&context);
+    }
     // Latency diagnostic (`SHOJI_LATENCY_TRACE`): anchor pair for the input-to-photon
     // measurement. Both readings are CLOCK_MONOTONIC, so a later `Instant`
     // delta added to the monotonic anchor gives a monotonic timestamp that is
@@ -6477,8 +6593,8 @@ fn render_surface_frame(
             ..
         } = state;
 
-        // The scene is built and rendered by the GPU clients render with; for an output of
-        // another GPU that one only puts the result on screen (see `CrossGpuTarget`).
+        // An output's scene is built and rendered by its own GPU, unless it is a
+        // `CrossGpuTarget`: then the render GPU builds it and this one only puts it on screen.
         let cross_gpu_render_node = tty_render_node.filter(|render_node| {
             *render_node != node
                 && tty_backends.contains_key(render_node)
@@ -6972,6 +7088,7 @@ fn render_surface_frame(
                 image_copy_capture_pending,
                 space,
                 &mut *renderer,
+                Some(&output),
                 &cursor_pointer_elements,
                 presented,
             );
@@ -6979,6 +7096,7 @@ fn render_surface_frame(
                 hyprland_toplevel_export_state,
                 space,
                 &mut *renderer,
+                Some(&output),
                 &cursor_pointer_elements,
                 presented,
             );
@@ -7818,10 +7936,28 @@ fn render_surface_frame(
         );
         let dmabuf_feedback =
             output_dmabuf_feedback(&surface.dmabuf_feedback, client_planes).clone();
+        // Only to surfaces whose primary output this is: a window across outputs of two GPUs
+        // would otherwise be sent both outputs' feedback in turn. A window this GPU could not
+        // import has no primary output, as nothing of it was drawn; it goes by where it is, so
+        // it is still told to reallocate.
         for window in state.space.elements_for_output(&output) {
+            let centred_here = state
+                .space
+                .element_geometry(window)
+                .zip(state.space.output_geometry(&output))
+                .is_some_and(|(window_geometry, output_geometry)| {
+                    output_geometry.contains(
+                        window_geometry.loc
+                            + Point::from((window_geometry.size.w / 2, window_geometry.size.h / 2)),
+                    )
+                })
+                .then(|| output.clone());
             window.send_dmabuf_feedback(
                 &output,
-                |_, _| Some(output.clone()),
+                |surface, states| {
+                    smithay::desktop::utils::surface_primary_scanout_output(surface, states)
+                        .or_else(|| centred_here.clone())
+                },
                 |_, _| &dmabuf_feedback,
             );
         }
@@ -7831,7 +7967,7 @@ fn render_surface_frame(
         {
             layer.send_dmabuf_feedback(
                 &output,
-                |_, _| Some(output.clone()),
+                smithay::desktop::utils::surface_primary_scanout_output,
                 |_, _| &dmabuf_feedback,
             );
         }
@@ -7839,7 +7975,7 @@ fn render_surface_frame(
             send_dmabuf_feedback_surface_tree(
                 lock_surface.wl_surface(),
                 &output,
-                |_, _| Some(output.clone()),
+                smithay::desktop::utils::surface_primary_scanout_output,
                 |_, _| &dmabuf_feedback,
             );
         }
@@ -13388,24 +13524,16 @@ pub(crate) fn capture_live_snapshot_for_close(
     };
     let output_name = output.name();
     let scale = Scale::from(output.current_scale().fractional_scale());
-    // Every output's scene is rendered on the GPU clients render with (outputs of other GPUs
-    // through `CrossGpuTarget`), so its snapshots are taken there too.
-    let backend_node = state
-        .tty_render_node
+    // Taken by the renderer that composites the output, the one that draws the close there.
+    let backend_node = output_compositing_node(state, &output_name)
+        .or(state.tty_render_node)
         .filter(|node| state.tty_backends.contains_key(node))
-        .or_else(|| {
-            state.tty_backends.iter().find_map(|(node, backend)| {
-                backend
-                    .surfaces
-                    .values()
-                    .any(|surface| surface.output.name() == output_name)
-                    .then_some(*node)
-            })
-        })
         .or_else(|| state.tty_backends.keys().next().copied());
     let Some(backend_node) = backend_node else {
         return Ok(false);
     };
+    let context = state.tty_backends[&backend_node].renderer.context_id();
+    state.activate_window_snapshots(&context);
 
     let ShojiWM {
         tty_backends,
@@ -13841,8 +13969,10 @@ fn closing_root_surface_source_elements(
     visual: WindowVisualState,
 ) -> Vec<TtyRenderElements> {
     // Render the frozen client-area snapshot as the window content.
-    if let Some(element) =
-        snapshot::live_snapshot_element(renderer, &snapshot.live, output_geo, scale, visual.opacity)
+    // A GPU that never drew the window has no snapshot of it and shows none of the close.
+    if let Some(live) = snapshot.live_for(&renderer.context_id())
+        && let Some(element) =
+            snapshot::live_snapshot_element(renderer, &live, output_geo, scale, visual.opacity)
         && let Ok(transformed) = transform_snapshot_elements(vec![element], visual)
     {
         return transformed;
@@ -13879,14 +14009,10 @@ fn is_nvidia_compressed_modifier(modifier: smithay::backend::allocator::Modifier
 
 fn surface_dmabuf_feedback(
     drm_output: &GbmDrmOutput,
-    render_formats: FormatSet,
+    main: (DrmNode, &FormatSet),
+    output_formats: &FormatSet,
     scanout_node: DrmNode,
-) -> Result<SurfaceDmabufFeedback, Box<dyn std::error::Error>> {
-    let scanout_formats = render_formats
-        .iter()
-        .filter(|format| !is_nvidia_compressed_modifier(format.modifier))
-        .copied()
-        .collect::<FormatSet>();
+) -> Result<(SurfaceDmabufFeedback, String), Box<dyn std::error::Error>> {
     let (primary_formats, primary_or_overlay_formats) = drm_output.with_compositor(|compositor| {
         let drm_surface = compositor.surface();
         let primary_formats = drm_surface.plane_info().formats.clone();
@@ -13903,44 +14029,18 @@ fn surface_dmabuf_feedback(
             .collect::<FormatSet>();
         (primary_formats, primary_or_overlay_formats)
     });
-
-    let primary_scanout_formats = primary_formats
-        .intersection(&scanout_formats)
-        .copied()
-        .collect::<Vec<_>>();
-    let primary_or_overlay_scanout_formats = primary_or_overlay_formats
-        .intersection(&scanout_formats)
-        .copied()
-        .collect::<Vec<_>>();
-
-    info!(
-        ?scanout_node,
-        render_feedback_format_count = render_formats.iter().count(),
-        scanout_feedback_format_count = scanout_formats.iter().count(),
-        filtered_nvidia_compressed_formats =
-            render_formats.iter().count() - scanout_formats.iter().count(),
-        primary_scanout_format_count = primary_scanout_formats.len(),
-        primary_or_overlay_scanout_format_count = primary_or_overlay_scanout_formats.len(),
-        "built tty output dmabuf scanout feedback"
-    );
-
-    let render = DmabufFeedbackBuilder::new(scanout_node.dev_id(), render_formats).build()?;
-    let scanout = DmabufFeedbackBuilder::new(scanout_node.dev_id(), scanout_formats)
-        .add_preference_tranche(
-            scanout_node.dev_id(),
-            TrancheFlags::Scanout,
-            primary_scanout_formats,
-            4u32..=6,
-        )
-        .add_preference_tranche(
-            scanout_node.dev_id(),
-            TrancheFlags::Scanout,
-            primary_or_overlay_scanout_formats,
-            4u32..=6,
-        )
-        .build()?;
-
-    Ok(SurfaceDmabufFeedback { render, scanout })
+    let (render, scanout) = feedback::plan_surface_feedback(&feedback::FeedbackInputs {
+        main_device: main.0.dev_id(),
+        main_formats: main.1,
+        output_device: scanout_node.dev_id(),
+        output_formats,
+        primary_plane_formats: &primary_formats,
+        primary_or_overlay_plane_formats: &primary_or_overlay_formats,
+    });
+    Ok((
+        feedback::build_surface_feedback(&render, &scanout)?,
+        format!("render [{}] scanout [{}]", render.summary(), scanout.summary()),
+    ))
 }
 
 /// A connector whose `connector_connected` failed and still owes us an output.
@@ -14277,12 +14377,20 @@ fn connector_connected(
         "connected tty output"
     );
 
-    // An output of a GPU other than the one clients render with is rendered on the latter and
-    // copied over (see `CrossGpuTarget`). Its clients are then best served buffers for the
-    // render GPU, not for this one.
+    // Each GPU composites its own outputs. One whose renderer cannot (see
+    // `BackendData::composites`) has the GPU clients render with draw its frames, which it
+    // then only copies to the screen (see `CrossGpuTarget`); its clients are then best served
+    // buffers for that GPU.
+    let main = state
+        .tty_render_node
+        .and_then(|render_node| {
+            let render_backend = state.tty_backends.get(&render_node)?;
+            Some((render_node, render_backend.renderer.dmabuf_formats()))
+        })
+        .unwrap_or_else(|| (node, state.tty_backends[&node].renderer.dmabuf_formats()));
     let cross_gpu_render = state
         .tty_render_node
-        .filter(|render_node| *render_node != node)
+        .filter(|render_node| *render_node != node && !state.tty_backends[&node].composites)
         .and_then(|render_node| {
             state.tty_backends.get(&render_node).map(|render_backend| {
                 (
@@ -14324,15 +14432,25 @@ fn connector_connected(
                     Some((render_node, _, render_formats)) => {
                         DmabufFeedbackBuilder::new(render_node.dev_id(), render_formats.clone())
                             .build()
-                            .map(|render| SurfaceDmabufFeedback {
-                                scanout: render.clone(),
-                                render,
+                            .map(|render| {
+                                (
+                                    SurfaceDmabufFeedback {
+                                        scanout: render.clone(),
+                                        render,
+                                    },
+                                    format!(
+                                        "{}:main:{}",
+                                        render_node.dev_id(),
+                                        render_formats.iter().count()
+                                    ),
+                                )
                             })
                             .map_err(Into::into)
                     }
                     None => surface_dmabuf_feedback(
                         &drm_output,
-                        backend.renderer.dmabuf_formats(),
+                        (main.0, &main.1),
+                        &backend.renderer.dmabuf_formats(),
                         node,
                     ),
                 };
@@ -14341,7 +14459,7 @@ fn connector_connected(
         }
     };
 
-    let (drm_output, dmabuf_feedback) = match initialized {
+    let (drm_output, (dmabuf_feedback, tranches)) = match initialized {
         Ok(pair) => pair,
         Err(err) => {
             unwind_half_connected_output(state, node, &output, &output.name());
@@ -14359,12 +14477,28 @@ fn connector_connected(
         supports_async_flip,
         "tty surface async page-flip (tearing) capability"
     );
+    let compositing_node = cross_gpu_render
+        .as_ref()
+        .map_or(node, |(render_node, _, _)| *render_node);
+    info!(
+        output = %output.name(),
+        ?compositing_node,
+        scanout_node = ?node,
+        %tranches,
+        "output gpus (feedback tranches as device:kind:formats, the main one last)"
+    );
+    crate::client_gpu::publish_output(crate::client_gpu::OutputGpuEntry {
+        output: output.name(),
+        compositing_node: format!("{compositing_node}"),
+        scanout_node: format!("{node}"),
+        feedback_tranches: tranches,
+    });
     let cross_gpu = cross_gpu_render.map(|(render_node, gbm, _)| {
         info!(
             ?node,
             ?render_node,
             output = %output.name(),
-            "output is on another gpu than clients render with; rendering it there and copying"
+            "output's gpu cannot composite; rendering it on the clients' gpu and copying"
         );
         CrossGpuTarget::new(&gbm, &output)
     });
@@ -14395,6 +14529,7 @@ fn connector_connected(
 /// configuration stays, see below.
 pub(crate) fn forget_output(state: &mut ShojiWM, output: &Output) {
     let output_name = output.name();
+    crate::client_gpu::forget_output(&output_name);
     state.forget_output_gamma(output);
     state.output_color.remove(&output_name);
     state.space.unmap_output(output);
@@ -14407,6 +14542,7 @@ pub(crate) fn forget_output(state: &mut ShojiWM, output: &Output) {
     // deleting the Rust-side entry here would otherwise leave the new Output at scale 1.
     state.hdr_pipelines.remove(&output_name);
     state.hdr_cursor_caches.remove(&output_name);
+    state.cursor_transform_caches.remove(&output_name);
     state.runtime_animation_outputs.remove(&output_name);
     state.damage_blink_visible.remove(&output_name);
     state.damage_blink_pending.remove(&output_name);
@@ -14701,8 +14837,25 @@ pub fn device_removed(state: &mut ShojiWM, node: DrmNode) {
     state
         .pending_connector_retries
         .retain(|pending| pending.node != node);
+    if state
+        .game_dmabuf_global
+        .as_ref()
+        .is_some_and(|(game_node, _)| *game_node == node)
+    {
+        state
+            .game_dmabuf_global_up
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (_, global) = state.game_dmabuf_global.take().unwrap();
+        state
+            .dmabuf_state
+            .destroy_global::<ShojiWM>(&state.display_handle, global);
+        info!(?node, "removed the games' linux-dmabuf global");
+    }
+    crate::client_gpu::forget_gpu(&format!("{node}"));
     if let Some(backend) = state.tty_backends.remove(&node) {
         state.loop_handle.remove(backend.drm_events);
+        crate::backend::shader_effect::forget_renderer_gl_names(&backend.renderer);
+        state.forget_window_snapshots_of(&backend.renderer.context_id());
     }
     state.notify_runtime_outputs_changed();
     info!(?node, "removed tty drm device");
@@ -14826,7 +14979,14 @@ fn reapply_hdr_connector_state(
 fn hdr_render_supports_fp16(state: &crate::state::ShojiWM, node: DrmNode) -> bool {
     let render_node = state
         .tty_render_node
-        .filter(|render_node| *render_node != node && state.tty_backends.contains_key(render_node))
+        .filter(|render_node| {
+            *render_node != node
+                && state.tty_backends.contains_key(render_node)
+                && state
+                    .tty_backends
+                    .get(&node)
+                    .is_some_and(|backend| !backend.composites)
+        })
         .unwrap_or(node);
     state
         .tty_backends

@@ -152,16 +152,35 @@ pub fn process_image_copy_capture_for_output<E: RenderElement<GlesRenderer>>(
 /// window's content (its surface tree + popups) into the frame's wl_buffer
 /// at the window's geometry size. SHM Xrgb8888 only — same format the
 /// constraints advertise.
+///
+/// With `output`, only toplevels shown there (or nowhere) are served: the renderer is the one
+/// compositing `output`, and a window on another GPU's output may hold a buffer this GPU
+/// cannot import.
 pub fn process_image_copy_capture_for_toplevels(
     pending: &mut Vec<PendingCapture>,
     space: &Space<Window>,
     renderer: &mut GlesRenderer,
+    output: Option<&smithay::output::Output>,
     cursor_pointer_elements: &[PointerRenderElement<GlesRenderer>],
     presented: Duration,
 ) {
     let mut i = 0;
     while i < pending.len() {
-        if !matches!(pending[i].target, CaptureTarget::Toplevel(_)) {
+        let served_elsewhere = match &pending[i].target {
+            CaptureTarget::Toplevel(weak) => weak.upgrade().is_some_and(|handle| {
+                space
+                    .elements()
+                    .find(|window| {
+                        window
+                            .user_data()
+                            .get::<ForeignToplevelHandle>()
+                            .is_some_and(|h| h.matches(&handle))
+                    })
+                    .is_some_and(|window| shown_elsewhere(space, window, output))
+            }),
+            _ => true,
+        };
+        if served_elsewhere {
             i += 1;
             continue;
         }
@@ -237,6 +256,18 @@ pub fn process_image_copy_capture_for_toplevels(
             }
         }
     }
+}
+
+/// The window is on some output, and `output` is not one of them.
+fn shown_elsewhere(
+    space: &Space<Window>,
+    window: &Window,
+    output: Option<&smithay::output::Output>,
+) -> bool {
+    output.is_some_and(|output| {
+        let outputs = space.outputs_for_element(window);
+        !outputs.is_empty() && !outputs.contains(output)
+    })
 }
 
 /// Compute what the buffer size for a window's capture should be *right now*
@@ -491,6 +522,7 @@ pub fn process_hyprland_toplevel_exports(
     state: &mut HyprlandToplevelExportState,
     space: &Space<Window>,
     renderer: &mut GlesRenderer,
+    output: Option<&smithay::output::Output>,
     cursor_pointer_elements: &[PointerRenderElement<GlesRenderer>],
     presented: Duration,
 ) {
@@ -516,6 +548,10 @@ pub fn process_hyprland_toplevel_exports(
             entry.frame.failed();
             continue;
         };
+        if shown_elsewhere(space, window, output) {
+            waiting.push(entry);
+            continue;
+        }
         let cursor = if entry.overlay_cursor {
             cursor_pointer_elements
         } else {

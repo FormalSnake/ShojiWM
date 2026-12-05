@@ -257,6 +257,12 @@ impl Window {
         self.entry().and_then(|entry| entry.snapshot.borrow().pid)
     }
 
+    /// The GPU that allocated the buffer the window shows (`intel`, `nvidia`, `amd`,
+    /// `unknown`); `None` for shared memory, no buffer, or once the window is gone.
+    pub fn buffer_gpu(&self) -> Option<&'static str> {
+        self.entry().and_then(|entry| entry.snapshot.borrow().buffer_gpu)
+    }
+
     /// The window's rect: the managed rect when the composition set one,
     /// otherwise the compositor's. Not tracked.
     pub fn rect(&self) -> Rect {
@@ -415,6 +421,7 @@ impl Window {
 fn empty_snapshot() -> WaylandWindowSnapshot {
     WaylandWindowSnapshot {
         pid: None,
+        buffer_gpu: None,
         output_name: None,
         plasma: None,
         minimized_geometry: None,

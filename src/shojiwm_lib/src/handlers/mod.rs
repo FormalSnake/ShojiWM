@@ -1028,15 +1028,15 @@ impl DmabufHandler for ShojiWM {
             }
             return;
         }
-        // Every output is rendered on the GPU clients render with (`tty_render_node`), so that
-        // is the one that has to take the buffer; another GPU importing it is no use.
-        let render_node = self
-            .tty_render_node
-            .filter(|node| self.tty_backends.contains_key(node));
-        let imported = self
-            .tty_backends
-            .iter_mut()
-            .filter(|(node, _)| render_node.is_none_or(|render_node| **node == render_node))
+        // Each GPU composites its own outputs, so a buffer is usable if any of them can sample
+        // it: one that cannot draws nothing of that surface until the client reallocates for
+        // the feedback of the output the surface is on. The GPU clients render with is asked
+        // first; the others import on their first draw.
+        let render_node = self.tty_render_node;
+        let mut backends = self.tty_backends.iter_mut().collect::<Vec<_>>();
+        backends.sort_by_key(|(node, _)| Some(**node) != render_node);
+        let imported = backends
+            .into_iter()
             .any(|(_, backend)| backend.renderer.import_dmabuf(&dmabuf, None).is_ok());
 
         if imported || self.tty_backends.is_empty() {
@@ -1163,6 +1163,13 @@ impl crate::protocols::screencopy::ScreencopyHandler for ShojiWM {
 
     fn screencopy_output_enabled(&self, output: &Output) -> bool {
         self.output_capturable(&output.name())
+    }
+
+    fn screencopy_output_dmabuf(&self, output: &Output) -> bool {
+        self.tty_render_node.is_none_or(|render_node| {
+            crate::backend::tty::output_compositing_node(self, &output.name())
+                .is_none_or(|node| node == render_node)
+        })
     }
 
     fn screencopy_state(&mut self) -> &mut crate::protocols::screencopy::ScreencopyManagerState {

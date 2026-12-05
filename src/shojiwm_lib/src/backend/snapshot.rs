@@ -8,12 +8,14 @@ use smithay::{
             element::texture::TextureRenderElement,
             element::{RenderElement, RenderElementStates},
             gles::{GlesError, GlesRenderer, GlesTexture},
+            ContextId,
             utils::DamageBag,
         },
     },
     output::OutputModeSource,
     utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Transform},
 };
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +28,8 @@ use crate::{
 pub struct LiveWindowSnapshot {
     pub id: smithay::backend::renderer::element::Id,
     pub texture: GlesTexture,
+    /// The renderer `texture` belongs to; no other may draw or bind it.
+    pub context: ContextId<GlesTexture>,
     pub rect: LogicalRect,
     pub z_index: usize,
     pub has_client_content: bool,
@@ -38,6 +42,9 @@ pub struct LiveWindowSnapshot {
 pub struct ClosingWindowSnapshot {
     pub window_id: String,
     pub live: LiveWindowSnapshot,
+    /// The window's snapshots taken by the other GPUs' renderers, for its outputs there.
+    /// `live.rect` is the one kept current.
+    pub other_gpus: Vec<LiveWindowSnapshot>,
     pub decoration: WindowDecorationState,
     pub transform: WindowTransform,
     /// Compositor clock time (ms) at which this snapshot was promoted into
@@ -66,6 +73,140 @@ pub struct ClosingWindowSnapshot {
     /// the closing window back to full opacity for the frame(s) between
     /// animation completion and `FinalizeClose`.
     pub native_animation_completed: bool,
+}
+
+impl ClosingWindowSnapshot {
+    /// The snapshot `context` can draw, at the current rect; `None` when the window had none
+    /// on that GPU.
+    pub fn live_for(&self, context: &ContextId<GlesTexture>) -> Option<LiveWindowSnapshot> {
+        if self.live.context == *context {
+            return Some(self.live.clone());
+        }
+        let mut live = self
+            .other_gpus
+            .iter()
+            .find(|snapshot| snapshot.context == *context)?
+            .clone();
+        live.rect = self.live.rect;
+        Some(live)
+    }
+}
+
+/// The window snapshots of one GL context while another context's are in
+/// `ShojiWM::live_window_snapshots` and its siblings.
+#[derive(Debug, Default)]
+pub struct ParkedWindowSnapshots {
+    live: HashMap<String, LiveWindowSnapshot>,
+    live_trackers: HashMap<String, OutputDamageTracker>,
+    complete: HashMap<String, LiveWindowSnapshot>,
+    complete_trackers: HashMap<String, OutputDamageTracker>,
+    dirty: HashSet<String>,
+}
+
+impl ParkedWindowSnapshots {
+    fn forget(&mut self, window_id: &str) {
+        self.live.remove(window_id);
+        self.live_trackers.remove(window_id);
+        self.complete.remove(window_id);
+        self.complete_trackers.remove(window_id);
+        self.dirty.remove(window_id);
+    }
+}
+
+impl crate::state::ShojiWM {
+    /// Puts `context`'s window snapshots in `live_window_snapshots` and its siblings, parking
+    /// the ones there. Every renderer calls it before it reads or captures a snapshot.
+    pub fn activate_window_snapshots(&mut self, context: &ContextId<GlesTexture>) {
+        if self.window_snapshots_context.as_ref() == Some(context) {
+            return;
+        }
+        let incoming = self
+            .parked_window_snapshots
+            .iter()
+            .position(|(parked, _)| parked == context)
+            .map(|index| self.parked_window_snapshots.swap_remove(index).1)
+            .unwrap_or_default();
+        let outgoing = ParkedWindowSnapshots {
+            live: std::mem::replace(&mut self.live_window_snapshots, incoming.live),
+            live_trackers: std::mem::replace(
+                &mut self.live_window_snapshot_trackers,
+                incoming.live_trackers,
+            ),
+            complete: std::mem::replace(&mut self.complete_window_snapshots, incoming.complete),
+            complete_trackers: std::mem::replace(
+                &mut self.complete_window_snapshot_trackers,
+                incoming.complete_trackers,
+            ),
+            dirty: std::mem::replace(&mut self.snapshot_dirty_window_ids, incoming.dirty),
+        };
+        if let Some(previous) = self.window_snapshots_context.replace(context.clone()) {
+            self.parked_window_snapshots.push((previous, outgoing));
+        }
+    }
+
+    /// Drops the parked contexts' snapshots of a window; callers drop the active ones.
+    pub fn forget_parked_window_snapshots(&mut self, window_id: &str) {
+        for (_, parked) in &mut self.parked_window_snapshots {
+            parked.forget(window_id);
+        }
+    }
+
+    /// Marks a window's snapshots stale on the parked contexts too; callers mark the active
+    /// ones.
+    pub fn mark_parked_window_snapshots_dirty(&mut self, window_id: &str) {
+        for (_, parked) in &mut self.parked_window_snapshots {
+            parked.dirty.insert(window_id.to_owned());
+        }
+    }
+
+    /// Takes a window's live snapshot out of every context, the active one first.
+    pub fn take_window_live_snapshots(&mut self, window_id: &str) -> Vec<LiveWindowSnapshot> {
+        let mut snapshots = Vec::new();
+        snapshots.extend(self.live_window_snapshots.remove(window_id));
+        for (_, parked) in &mut self.parked_window_snapshots {
+            snapshots.extend(parked.live.remove(window_id));
+        }
+        snapshots
+    }
+
+    /// Puts live snapshots taken by `take_window_live_snapshots` back where they came from.
+    pub fn restore_window_live_snapshots(
+        &mut self,
+        window_id: &str,
+        snapshots: Vec<LiveWindowSnapshot>,
+    ) {
+        for snapshot in snapshots {
+            match self
+                .parked_window_snapshots
+                .iter_mut()
+                .find(|(context, _)| *context == snapshot.context)
+            {
+                Some((_, parked)) => parked.live.insert(window_id.to_owned(), snapshot),
+                None => self
+                    .live_window_snapshots
+                    .insert(window_id.to_owned(), snapshot),
+            };
+        }
+    }
+
+    /// Drops what the window snapshots of a renderer that is going away hold.
+    pub fn forget_window_snapshots_of(&mut self, context: &ContextId<GlesTexture>) {
+        self.parked_window_snapshots
+            .retain(|(parked, _)| parked != context);
+        if self.window_snapshots_context.as_ref() == Some(context) {
+            self.window_snapshots_context = None;
+            self.live_window_snapshots.clear();
+            self.live_window_snapshot_trackers.clear();
+            self.complete_window_snapshots.clear();
+            self.complete_window_snapshot_trackers.clear();
+            self.snapshot_dirty_window_ids.clear();
+        }
+        for closing in self.closing_window_snapshots.values_mut() {
+            closing
+                .other_gpus
+                .retain(|snapshot| snapshot.context != *context);
+        }
+    }
 }
 
 pub fn retarget_snapshot_rect(snapshot: &mut LiveWindowSnapshot, rect: LogicalRect) -> bool {
@@ -97,10 +238,12 @@ pub fn capture_snapshot<E: RenderElement<GlesRenderer>>(
         return Ok(None);
     }
 
+    let existing = existing.filter(|existing| existing.context == renderer.context_id());
     let mut snapshot = if let Some(existing) = existing {
         let LiveWindowSnapshot {
             id,
             texture,
+            context,
             scene_signature,
             damage,
             ..
@@ -109,6 +252,7 @@ pub fn capture_snapshot<E: RenderElement<GlesRenderer>>(
             LiveWindowSnapshot {
                 id,
                 texture,
+                context,
                 rect,
                 z_index,
                 has_client_content,
@@ -124,6 +268,7 @@ pub fn capture_snapshot<E: RenderElement<GlesRenderer>>(
                     Fourcc::Abgr8888,
                     (physical.size.w, physical.size.h).into(),
                 )?,
+                context,
                 rect,
                 z_index,
                 has_client_content,
@@ -140,6 +285,7 @@ pub fn capture_snapshot<E: RenderElement<GlesRenderer>>(
                 Fourcc::Abgr8888,
                 (physical.size.w, physical.size.h).into(),
             )?,
+            context: renderer.context_id(),
             rect,
             z_index,
             has_client_content,
@@ -252,6 +398,7 @@ pub fn duplicate_snapshot(
     let mut duplicated = LiveWindowSnapshot {
         id: smithay::backend::renderer::element::Id::new(),
         texture: Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, size)?,
+        context: renderer.context_id(),
         rect: source.rect,
         z_index: source.z_index,
         has_client_content: source.has_client_content,
@@ -325,6 +472,9 @@ pub fn closing_snapshot_element(
     output_geo: Rectangle<i32, Logical>,
     scale: Scale<f64>,
 ) -> Option<TextureRenderElement<GlesTexture>> {
+    if snapshot.live.context != renderer.context_id() {
+        return None;
+    }
     let transformed =
         crate::backend::visual::transformed_root_rect(snapshot.live.rect, snapshot.transform);
     let transformed_rect = Rectangle::new(
@@ -376,6 +526,9 @@ pub fn live_snapshot_element(
     scale: Scale<f64>,
     alpha: f32,
 ) -> Option<TextureRenderElement<GlesTexture>> {
+    if snapshot.context != renderer.context_id() {
+        return None;
+    }
     let rect = Rectangle::new(
         Point::from((snapshot.rect.x, snapshot.rect.y)),
         (snapshot.rect.width, snapshot.rect.height).into(),

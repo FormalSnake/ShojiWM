@@ -351,6 +351,7 @@ where
         };
 
         let overlay_cursor = overlay_cursor != 0;
+        let offer_dmabuf = state.screencopy_output_dmabuf(&output);
         let info = ScreencopyFrameInfo {
             output,
             overlay_cursor,
@@ -380,7 +381,7 @@ where
             // OBS-side consumption is slow enough to back-pressure the PipeWire
             // buffer pool and cap effective fps at ~19. Setting SHOJI_SCREENCOPY_NO_DMABUF=1
             // forces clients onto the SHM fallback, which uses an uncompressed buffer.
-            if screencopy_dmabuf_advertising_enabled() {
+            if screencopy_dmabuf_advertising_enabled() && offer_dmabuf {
                 frame.linux_dmabuf(
                     Fourcc::Xrgb8888 as u32,
                     buffer_size.w as u32,
@@ -428,6 +429,10 @@ pub trait ScreencopyHandler {
     fn frame(&mut self, manager: &ZwlrScreencopyManagerV1, screencopy: Screencopy);
 
     fn screencopy_output_enabled(&self, output: &Output) -> bool;
+
+    /// Whether a client can be offered a dmabuf for `output`: clients allocate one for the
+    /// linux-dmabuf main device, which the GPU compositing `output` may not import.
+    fn screencopy_output_dmabuf(&self, output: &Output) -> bool;
 
     fn screencopy_state(&mut self) -> &mut ScreencopyManagerState;
 }

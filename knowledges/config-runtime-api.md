@@ -157,6 +157,14 @@ an environment variable for session wrappers, and the command line wins.
 | `--xwayland-satellite-glamor <gl\|es\|none>` | `SHOJI_XWAYLAND_SATELLITE_GLAMOR` | Glamor mode |
 | `-h`, `--help` / `-V`, `--version` | | |
 
+On a machine with several GPUs every one is opened and each output is
+composited by the GPU it is connected to. Clients render by default on the
+one `SHOJI_RENDER_DEVICE` names (a device path, `integrated` or `discrete`),
+else the one `RuntimeLauncher::render_device` names (`ConfigBuilder::render_device`
+in `shojiwm_rs`), else the GPU driving the built-in panel.
+`SHOJI_TTY_DRM_DEVICE` (comma-separated paths) still limits which GPUs are
+opened.
+
 Runtime-specific options are declared with `RuntimeLauncher::extra_args` and
 show up in `--help` under their own heading; the TypeScript runtime adds
 `--decoration-runtime <PATH>` (`SHOJI_DECORATION_RUNTIME`).

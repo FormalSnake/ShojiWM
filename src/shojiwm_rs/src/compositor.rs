@@ -1547,6 +1547,12 @@ impl DebugController {
             registry.pending.debug = true;
         });
     }
+
+    /// Each GPU's role, which GPU composites each output and what its dmabuf feedback
+    /// offers, and each client's class and the linux-dmabuf global it was shown.
+    pub fn gpu_report(&self) -> shojiwm_lib::client_gpu::GpuReport {
+        shojiwm_lib::client_gpu::report()
+    }
 }
 
 /// `COMPOSITOR.event`.

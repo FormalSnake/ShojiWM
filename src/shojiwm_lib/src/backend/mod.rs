@@ -42,7 +42,7 @@ use std::{
 
 use smithay::{
     backend::{
-        drm::DrmNode,
+        drm::{DrmNode, NodeType},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, primary_gpu},
@@ -212,7 +212,7 @@ pub fn run_tty_udev(
         warn!("no primary drm node reported by smithay");
     }
 
-    let candidates = udev
+    let mut candidates = udev
         .device_list()
         .map(|(dev_id, path)| {
             let node = DrmNode::from_dev_id(dev_id)?;
@@ -221,9 +221,13 @@ pub fn run_tty_udev(
                 path: path.to_path_buf(),
                 connected_connectors: connected_drm_connectors(path),
                 is_primary: primary_node.is_some_and(|primary| primary == node),
+                kind: GpuKind::of_card(path),
             })
         })
         .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    // udev hands the devices out of a hash map: without this the first one, which becomes the
+    // GPU clients render with, could change from one start to the next.
+    candidates.sort_by(|a, b| a.path.cmp(&b.path));
 
     if candidates.is_empty() {
         return Err("no drm devices found for tty backend".into());
@@ -235,6 +239,7 @@ pub fn run_tty_udev(
                 ?candidate.node,
                 path = ?candidate.path,
                 is_primary = candidate.is_primary,
+                kind = ?candidate.kind,
                 "discovered drm device without connected connectors"
             );
         } else {
@@ -242,13 +247,34 @@ pub fn run_tty_udev(
                 ?candidate.node,
                 path = ?candidate.path,
                 is_primary = candidate.is_primary,
+                kind = ?candidate.kind,
                 connectors = ?candidate.connected_connectors,
                 "discovered drm device with connected connectors"
             );
         }
     }
 
-    let selected_devices = select_tty_devices(&candidates)?;
+    let mut selected_devices = select_tty_devices(&candidates)?;
+    let render_device = std::env::var("SHOJI_RENDER_DEVICE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| runtime.render_device());
+    if let Some(render_device) = render_device {
+        match RenderDevice::parse(&render_device) {
+            Some(preference) => {
+                if !put_render_device_first(&mut selected_devices, &preference) {
+                    warn!(
+                        render_device,
+                        "no opened drm device matches the render device; keeping the default"
+                    );
+                }
+            }
+            None => warn!(
+                render_device,
+                "render device is not a path, `integrated` or `discrete`; keeping the default"
+            ),
+        }
+    }
     state.tty_device_paths = selected_devices
         .iter()
         .map(|candidate| (candidate.node, candidate.path.clone()))
@@ -588,6 +614,97 @@ struct TtyDeviceCandidate {
     path: PathBuf,
     connected_connectors: Vec<String>,
     is_primary: bool,
+    kind: GpuKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuKind {
+    Integrated,
+    Discrete,
+    Unknown,
+}
+
+impl GpuKind {
+    /// Intel's and NVIDIA's drivers each drive one kind only. Other drivers (amdgpu) drive
+    /// both, and their integrated GPU sits off PCI bus 0, so they are told apart by which
+    /// one the firmware booted on, the integrated one on every hybrid laptop.
+    fn from_facts(driver: Option<&str>, boot_vga: Option<bool>) -> Self {
+        match (driver, boot_vga) {
+            (Some("i915" | "xe"), _) => Self::Integrated,
+            (Some("nvidia" | "nouveau"), _) => Self::Discrete,
+            (_, Some(true)) => Self::Integrated,
+            (_, Some(false)) => Self::Discrete,
+            (_, None) => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn of_card(card_path: &Path) -> Self {
+        let Some(card) = card_path.file_name() else {
+            return Self::Unknown;
+        };
+        let device = Path::new("/sys/class/drm").join(card).join("device");
+        let boot_vga = fs::read_to_string(device.join("boot_vga"))
+            .ok()
+            .map(|value| value.trim() == "1");
+        Self::from_facts(card_driver(card_path).as_deref(), boot_vga)
+    }
+}
+
+pub(crate) fn card_driver(card_path: &Path) -> Option<String> {
+    let card = card_path.file_name()?;
+    let driver = fs::read_link(Path::new("/sys/class/drm").join(card).join("device/driver")).ok()?;
+    driver.file_name()?.to_str().map(str::to_owned)
+}
+
+/// `SHOJI_RENDER_DEVICE` / [`crate::runtime_api::RuntimeLauncher::render_device`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RenderDevice {
+    Path(PathBuf),
+    Kind(GpuKind),
+}
+
+impl RenderDevice {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "" => None,
+            "integrated" => Some(Self::Kind(GpuKind::Integrated)),
+            "discrete" => Some(Self::Kind(GpuKind::Discrete)),
+            path => Some(Self::Path(PathBuf::from(path))),
+        }
+    }
+
+    fn matches(&self, path: &Path, kind: GpuKind, node: Option<DrmNode>) -> bool {
+        match self {
+            Self::Kind(wanted) => kind == *wanted,
+            Self::Path(wanted) => {
+                path_matches_override(path, wanted.as_os_str())
+                    || DrmNode::from_path(wanted)
+                        .ok()
+                        .and_then(|wanted| wanted.node_with_type(NodeType::Primary)?.ok())
+                        .is_some_and(|wanted| Some(wanted) == node)
+            }
+        }
+    }
+}
+
+/// The first device opened is the one clients render with (`device_added`). Returns whether
+/// one matched.
+fn put_render_device_first(
+    selected: &mut Vec<&TtyDeviceCandidate>,
+    preference: &RenderDevice,
+) -> bool {
+    put_first(selected, |candidate| {
+        preference.matches(&candidate.path, candidate.kind, Some(candidate.node))
+    })
+}
+
+fn put_first<T>(items: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> bool {
+    let Some(index) = items.iter().position(matches) else {
+        return false;
+    };
+    let item = items.remove(index);
+    items.insert(0, item);
+    true
 }
 
 fn select_tty_devices(
@@ -741,4 +858,68 @@ pub(crate) fn connected_drm_connectors(card_path: &Path) -> Vec<String> {
             (status.trim() == "connected").then_some(name)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod render_device_tests {
+    use super::{GpuKind, RenderDevice, put_first};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn drivers_that_drive_one_kind_decide_it_and_boot_vga_decides_the_rest() {
+        assert_eq!(GpuKind::from_facts(Some("i915"), Some(false)), GpuKind::Integrated);
+        assert_eq!(GpuKind::from_facts(Some("xe"), None), GpuKind::Integrated);
+        assert_eq!(GpuKind::from_facts(Some("nvidia"), Some(true)), GpuKind::Discrete);
+        assert_eq!(GpuKind::from_facts(Some("nouveau"), None), GpuKind::Discrete);
+        assert_eq!(GpuKind::from_facts(Some("amdgpu"), Some(true)), GpuKind::Integrated);
+        assert_eq!(GpuKind::from_facts(Some("amdgpu"), Some(false)), GpuKind::Discrete);
+        assert_eq!(GpuKind::from_facts(Some("amdgpu"), None), GpuKind::Unknown);
+    }
+
+    #[test]
+    fn the_render_device_is_a_kind_or_a_path() {
+        assert_eq!(
+            RenderDevice::parse("integrated"),
+            Some(RenderDevice::Kind(GpuKind::Integrated))
+        );
+        assert_eq!(
+            RenderDevice::parse(" discrete "),
+            Some(RenderDevice::Kind(GpuKind::Discrete))
+        );
+        assert_eq!(
+            RenderDevice::parse("/dev/dri/card2"),
+            Some(RenderDevice::Path(PathBuf::from("/dev/dri/card2")))
+        );
+        assert_eq!(RenderDevice::parse(""), None);
+    }
+
+    /// g815: the RTX (card1) drives the AOC and the panel, the Arrow Lake iGPU (card2) the
+    /// DualUp. Opened in path order, the RTX would come first.
+    #[test]
+    fn the_preferred_gpu_is_opened_first_and_the_rest_keep_their_order() {
+        let gpus = [
+            (Path::new("/dev/dri/card0"), GpuKind::Unknown),
+            (Path::new("/dev/dri/card1"), GpuKind::Discrete),
+            (Path::new("/dev/dri/card2"), GpuKind::Integrated),
+        ];
+        let order = |preference: &str| {
+            let preference = RenderDevice::parse(preference).unwrap();
+            let mut opened = gpus.to_vec();
+            let matched = put_first(&mut opened, |(path, kind)| {
+                preference.matches(path, *kind, None)
+            });
+            (
+                matched,
+                opened
+                    .iter()
+                    .map(|(path, _)| path.file_name().unwrap().to_str().unwrap())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(order("integrated"), (true, vec!["card2", "card0", "card1"]));
+        assert_eq!(order("discrete"), (true, vec!["card1", "card0", "card2"]));
+        assert_eq!(order("card2"), (true, vec!["card2", "card0", "card1"]));
+        assert_eq!(order("/dev/dri/card1"), (true, vec!["card1", "card0", "card2"]));
+        assert_eq!(order("/dev/dri/card9"), (false, vec!["card0", "card1", "card2"]));
+    }
 }

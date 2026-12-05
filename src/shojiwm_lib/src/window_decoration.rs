@@ -543,6 +543,7 @@ impl ShojiWM {
         self.live_window_snapshot_trackers.remove(window_id);
         self.complete_window_snapshots.remove(window_id);
         self.complete_window_snapshot_trackers.remove(window_id);
+        self.forget_parked_window_snapshots(window_id);
     }
 }
 

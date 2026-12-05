@@ -128,6 +128,14 @@ pub trait RuntimeLauncher {
     fn start_locked(&self) -> bool {
         false
     }
+
+    /// The GPU clients render on by default (the linux-dmabuf main device), when the
+    /// compositor drives several: a device path (`/dev/dri/card1`, a `by-path` link, or
+    /// `card1`), `integrated` or `discrete`. `SHOJI_RENDER_DEVICE` wins over it. `None`
+    /// keeps the built-in choice, the GPU driving the built-in panel.
+    fn render_device(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Everything a launcher gets to build its runtime from.
@@ -193,6 +201,11 @@ impl RuntimeBoot {
     /// See [`RuntimeLauncher::start_locked`].
     pub fn start_locked(&self) -> bool {
         self.launcher.start_locked()
+    }
+
+    /// See [`RuntimeLauncher::render_device`].
+    pub fn render_device(&self) -> Option<String> {
+        self.launcher.render_device()
     }
 
     /// [`launch`](Self::launch) for a compositor listening on `wayland_display`.

@@ -1065,6 +1065,10 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceElement {
 }
 
 #[cfg(test)]
+#[path = "cross_gpu_import_tests.rs"]
+mod cross_gpu_import_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{color_uniforms, compute_sample_uv_compensation};
     use cgmath::Vector2;

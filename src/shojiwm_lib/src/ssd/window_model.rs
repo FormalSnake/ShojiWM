@@ -83,6 +83,10 @@ pub struct WaylandWindowSnapshot {
     /// (`_NET_WM_PID` for an X11 window on Xwayland); `None` when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<i32>,
+    /// The GPU that allocated the buffer the window shows now (`intel`, `nvidia`, `amd`,
+    /// `unknown`); `None` for shared memory or no buffer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_gpu: Option<&'static str>,
 }
 
 /// `_NET_WM_STATE` and `WM_NORMAL_HINTS` of an X11 window, as far as they say
@@ -1100,6 +1104,7 @@ impl ShojiWM {
                 .wl_surface()
                 .client()
                 .and_then(|client| crate::state::client_pid(&client)),
+            buffer_gpu: crate::client_gpu::surface_buffer_gpu(toplevel.wl_surface()),
         }
     }
 
@@ -1107,6 +1112,7 @@ impl ShojiWM {
         let Some(x11) = window.x11_surface() else {
             return WaylandWindowSnapshot {
                 pid: None,
+                buffer_gpu: None,
                 output_name: None,
                 id: "unknown".into(),
                 title: String::new(),
@@ -1252,6 +1258,8 @@ impl ShojiWM {
                     .map(|(least, _)| f64::from(least.numerator) / f64::from(least.denominator)),
             }),
             pid: x11.pid().and_then(|pid| i32::try_from(pid).ok()),
+            buffer_gpu: smithay::wayland::seat::WaylandFocus::wl_surface(window)
+                .and_then(|surface| crate::client_gpu::surface_buffer_gpu(&surface)),
         }
     }
 
@@ -1682,6 +1690,7 @@ mod tests {
     fn foreign_toplevel_id_is_sent_once_known() {
         let mut snapshot = WaylandWindowSnapshot {
             pid: None,
+            buffer_gpu: None,
             id: "0x1".into(),
             title: String::new(),
             app_id: None,
