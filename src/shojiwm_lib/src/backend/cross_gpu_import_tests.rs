@@ -34,6 +34,7 @@ const COLOR: [f32; 4] = [0.2, 0.6, 0.8, 1.0];
 
 struct Gpu {
     node: String,
+    intel: bool,
     gbm: GbmDevice<DrmDeviceFd>,
     renderer: GlesRenderer,
 }
@@ -63,6 +64,7 @@ fn open(driver: &[&str]) -> Option<Gpu> {
     let renderer = unsafe { GlesRenderer::new(context) }.ok()?;
     Some(Gpu {
         node,
+        intel: driver.contains(&"i915"),
         gbm,
         renderer,
     })
@@ -277,7 +279,14 @@ fn pattern_bytes(width: i32, height: i32) -> Vec<u8> {
         .collect()
 }
 
-const AWKWARD_SIZES: [(i32, i32); 4] = [(193, 263), (540, 210), (675, 263), (1920, 1080)];
+const AWKWARD_SIZES: [(i32, i32); 6] = [
+    (193, 263),
+    (540, 210),
+    (675, 263),
+    (1366, 768),
+    (1920, 1080),
+    (2559, 1439),
+];
 
 /// A LINEAR buffer `gpu` allocates, the pattern written through a CPU mapping at the
 /// buffer's own stride and offset.
@@ -656,8 +665,7 @@ fn probe_copy(
 ) -> (usize, std::time::Duration) {
     let (width, height) = (client.width() as i32, client.height() as i32);
     let started = std::time::Instant::now();
-    let owner = from.map(|gpu| &mut gpu.renderer);
-    let copy = foreign_buffer::copy_for_probe(owner, &mut to.renderer, path, client, None, None)
+    let copy = copy_once(from, to, path, client, None, None)
         .unwrap_or_else(|error| panic!("{what}: the copy failed: {error}"));
     let spent = started.elapsed();
     let read = draw_pattern_through_surface_shader(to, copy.texture());
@@ -670,6 +678,34 @@ fn probe_copy(
         width * height,
     );
     (count, spent)
+}
+
+/// `client` copied for `to` by `from` along `path`, `previous` updated over `damage`, with
+/// Intel's GBM allocating a shared buffer.
+fn copy_once(
+    from: Option<&mut Gpu>,
+    to: &mut Gpu,
+    path: CopyPath,
+    client: &Dmabuf,
+    damage: Option<&[Rectangle<i32, smithay::utils::Buffer>]>,
+    previous: Option<foreign_buffer::GpuCopy>,
+) -> Result<foreign_buffer::GpuCopy, smithay::backend::renderer::gles::GlesError> {
+    let (owner, allocator) = match from {
+        Some(gpu) => {
+            let allocator = if gpu.intel { &gpu.gbm } else { &to.gbm };
+            (Some(&mut gpu.renderer), Some(allocator))
+        }
+        None => (None, None),
+    };
+    foreign_buffer::copy_for_probe(
+        owner,
+        &mut to.renderer,
+        allocator,
+        path,
+        client,
+        damage,
+        previous,
+    )
 }
 
 /// The tiled modifiers `gpu` renders to, its vendor's, compression ones left out: what Mesa
@@ -758,65 +794,241 @@ fn cross_gpu_pattern_mapped_linear_is_drawn_exactly_on_nvidia() {
     }
 }
 
-/// What a copy costs per commit, whole buffer and a damaged strip, after a warm-up.
+/// How a client buffer reaches another GPU in the probes: `Shared`, or `Readback` with the
+/// owner's read queued at commit (`queued`) or done in the frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Route {
+    Shared,
+    Readback { queued: bool },
+}
+
+impl Route {
+    fn path(self) -> CopyPath {
+        match self {
+            Route::Shared => CopyPath::Shared,
+            Route::Readback { .. } => CopyPath::Readback,
+        }
+    }
+}
+
+/// The gap between a commit and the frame that draws it, in which a queued read runs.
+const COMMIT_TO_FRAME: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// `previous` brought to the client's next commit over `damage` along `route`, the read
+/// queued `COMMIT_TO_FRAME` before the frame where the route queues it. Returns the copy and
+/// what the frame spent on it.
+fn next_frame(
+    owner: &mut Gpu,
+    target: &mut Gpu,
+    route: Route,
+    client: &Dmabuf,
+    damage: &[Rectangle<i32, smithay::utils::Buffer>],
+    mut previous: foreign_buffer::GpuCopy,
+) -> (foreign_buffer::GpuCopy, std::time::Duration) {
+    if route == (Route::Readback { queued: true }) {
+        previous
+            .queue_for_probe(&mut owner.renderer, client, damage)
+            .unwrap();
+        std::thread::sleep(COMMIT_TO_FRAME);
+    }
+    let started = std::time::Instant::now();
+    let copy = copy_once(
+        Some(owner),
+        target,
+        route.path(),
+        client,
+        Some(damage),
+        Some(previous),
+    )
+    .unwrap();
+    (copy, started.elapsed())
+}
+
+/// What a copy costs the frame that draws it, whole 2560x1440 buffer and a 256x256 damage,
+/// after a warm-up: the old read back in the frame against `Shared` from Intel and the queued
+/// read back from NVIDIA. `frame cpu` is what the compositor's thread spends; `done` runs on
+/// to the target GPU having drawn a shared copy. A whole shared frame cannot land on NVIDIA
+/// in 1.5 ms here: Intel takes 2.1 ms at best to write 14.7 MB LINEAR and NVIDIA about 1 ms
+/// to pull it over PCIe, each on its own GPU, so the two pipeline across frames.
 #[test]
 #[ignore = "needs an Intel and an NVIDIA render node; draws offscreen only"]
 fn cross_gpu_copy_cost() {
     let Some((mut intel, mut nvidia)) = gpus() else {
         return;
     };
-    for (width, height) in [(2560, 1440), (540, 210)] {
-        let intel_tiled = tiled_modifiers(&intel);
-        let nvidia_tiled = tiled_modifiers(&nvidia);
-        let intel_buffer = gpu_pattern_buffer(&mut intel, &intel_tiled, width, height).unwrap();
-        let nvidia_buffer = gpu_pattern_buffer(&mut nvidia, &nvidia_tiled, width, height).unwrap();
-        let strip = [Rectangle::<i32, smithay::utils::Buffer>::new(
-            (0, 0).into(),
-            (width, 40.min(height)).into(),
-        )];
-        for (path, client, intel_owns) in [
-            (CopyPath::Readback, &nvidia_buffer, false),
-            (CopyPath::Readback, &intel_buffer, true),
+    let (width, height) = (2560, 1440);
+    let intel_tiled = tiled_modifiers(&intel);
+    let nvidia_tiled = tiled_modifiers(&nvidia);
+    let intel_buffer = gpu_pattern_buffer(&mut intel, &intel_tiled, width, height).unwrap();
+    let nvidia_buffer = gpu_pattern_buffer(&mut nvidia, &nvidia_tiled, width, height).unwrap();
+    let whole = [Rectangle::<i32, smithay::utils::Buffer>::from_size((width, height).into())];
+    let square = [Rectangle::<i32, smithay::utils::Buffer>::new(
+        (1000, 600).into(),
+        (256, 256).into(),
+    )];
+    let mut shared_whole = Vec::new();
+    for (intel_owns, route) in [
+        (true, Route::Readback { queued: false }),
+        (true, Route::Shared),
+        (false, Route::Readback { queued: false }),
+        (false, Route::Readback { queued: true }),
+    ] {
+        let client = if intel_owns {
+            &intel_buffer
+        } else {
+            &nvidia_buffer
+        };
+        for damage in [&whole[..], &square[..]] {
+            let (owner, target) = if intel_owns {
+                (&mut intel, &mut nvidia)
+            } else {
+                (&mut nvidia, &mut intel)
+            };
+            let mut copy = Some(
+                copy_once(Some(&mut *owner), target, route.path(), client, None, None).unwrap(),
+            );
+            let mut frame = Vec::new();
+            let mut drawn = Vec::new();
+            for _ in 0..40 {
+                let started = std::time::Instant::now();
+                let (next, spent) =
+                    next_frame(owner, target, route, client, damage, copy.take().unwrap());
+                next.wait_drawn();
+                frame.push(spent.as_secs_f64() * 1000.0);
+                drawn.push(match route {
+                    Route::Shared => started.elapsed().as_secs_f64() * 1000.0,
+                    Route::Readback { .. } => spent.as_secs_f64() * 1000.0,
+                });
+                copy = Some(next);
+            }
+            let median = |times: &[f64]| {
+                let mut steady = times[5..].to_vec();
+                steady.sort_by(f64::total_cmp);
+                (steady[steady.len() / 2], steady[steady.len() - 1])
+            };
+            let (cpu, _) = median(&frame);
+            let (done, worst) = median(&drawn);
+            eprintln!(
+                "{} -> {} {route:?} {width}x{height} {}: frame cpu {cpu:.2} ms, done median {done:.2} ms, worst {worst:.2} ms",
+                owner.node,
+                target.node,
+                if damage.len() == 1 && damage[0] == square[0] {
+                    "256x256 damage"
+                } else {
+                    "whole buffer"
+                },
+            );
+            if route == Route::Shared && damage == &whole[..] {
+                shared_whole.push((owner.node.clone(), cpu));
+            }
+        }
+    }
+    for (owner, cpu) in shared_whole {
+        assert!(
+            cpu < 1.5,
+            "a whole shared frame from {owner} took the compositor {cpu:.2} ms"
+        );
+    }
+}
+
+/// A copy updated over a damaged square after the client redrew it: the square holds the new
+/// pixels and everything else the old, Intel to NVIDIA shared and NVIDIA to Intel through a
+/// queued read, at awkward widths.
+#[test]
+#[ignore = "needs an Intel and an NVIDIA render node; draws offscreen only"]
+fn cross_gpu_pattern_damage_updates_exactly() {
+    let Some((mut intel, mut nvidia)) = gpus() else {
+        return;
+    };
+    let mut wrong = Vec::new();
+    for (width, height) in [(1366, 768), (2559, 1439), (193, 263)] {
+        for (intel_owns, route) in [
+            (true, Route::Shared),
+            (false, Route::Readback { queued: true }),
         ] {
             let (owner, target) = if intel_owns {
                 (&mut intel, &mut nvidia)
             } else {
                 (&mut nvidia, &mut intel)
             };
-            for damage in [None, Some(&strip[..])] {
-                let mut copy = None;
-                let mut times = Vec::new();
-                for _ in 0..12 {
-                    let started = std::time::Instant::now();
-                    let next = foreign_buffer::copy_for_probe(
-                        Some(&mut owner.renderer),
-                        &mut target.renderer,
-                        path,
-                        client,
-                        if copy.is_some() { damage } else { None },
-                        copy.take(),
-                    )
-                    .unwrap();
-                    times.push(started.elapsed().as_secs_f64() * 1000.0);
-                    copy = Some(next);
-                }
-                let mut steady = times[2..].to_vec();
-                steady.sort_by(f64::total_cmp);
-                eprintln!(
-                    "{} -> {} {path:?} {width}x{height} {}: median {:.2} ms, worst {:.2} ms",
-                    owner.node,
-                    target.node,
-                    if damage.is_some() {
-                        "40-row damage"
+            let modifiers = tiled_modifiers(owner);
+            let client = gpu_pattern_buffer(owner, &modifiers, width, height).unwrap();
+            let copy = copy_once(Some(&mut *owner), target, route.path(), &client, None, None)
+                .unwrap_or_else(|error| panic!("{} {route:?}: {error}", owner.node));
+            let square = Rectangle::<i32, smithay::utils::Buffer>::new(
+                (width / 3, height / 4).into(),
+                ((width / 2).min(301), (height / 2).min(257)).into(),
+            );
+            redraw_shifted(owner, &client, square);
+            let (copy, _) = next_frame(owner, target, route, &client, &[square], copy);
+            let read = draw_pattern_through_surface_shader(target, copy.texture());
+            let mut count = 0;
+            for y in 0..height {
+                for x in 0..width {
+                    let at = ((y * width + x) * 4) as usize;
+                    let got = u32::from_le_bytes(read[at..at + 4].try_into().unwrap());
+                    let want = if square.contains((x, y)) {
+                        pattern_word(x + SHIFT, y + SHIFT)
                     } else {
-                        "whole buffer"
-                    },
-                    steady[steady.len() / 2],
-                    steady[steady.len() - 1],
-                );
+                        pattern_word(x, y)
+                    };
+                    count += usize::from(got != want);
+                }
+            }
+            eprintln!(
+                "{} -> {} {route:?} {width}x{height}, damage {square:?}: {count} pixels wrong",
+                owner.node, target.node
+            );
+            if count != 0 {
+                wrong.push(format!("{} {route:?} {width}x{height}: {count}", owner.node));
             }
         }
     }
+    assert!(wrong.is_empty(), "drawn wrong: {wrong:?}");
+}
+
+const SHIFT: i32 = 37;
+
+/// `square` of `client` drawn again by `gpu` with the pattern shifted by `SHIFT`.
+fn redraw_shifted(
+    gpu: &mut Gpu,
+    client: &Dmabuf,
+    square: Rectangle<i32, smithay::utils::Buffer>,
+) {
+    use smithay::backend::renderer::ImportMem;
+    let (width, height) = (client.width() as i32, client.height() as i32);
+    let shifted = (0..height)
+        .flat_map(|y| (0..width).flat_map(move |x| pattern_word(x + SHIFT, y + SHIFT).to_le_bytes()))
+        .collect::<Vec<_>>();
+    let source = gpu
+        .renderer
+        .import_memory(&shifted, Fourcc::Argb8888, Size::from((width, height)), false)
+        .unwrap();
+    let mut dmabuf = client.clone();
+    let size = Size::from((width, height));
+    let mut framebuffer = gpu.renderer.bind(&mut dmabuf).unwrap();
+    let mut frame = gpu
+        .renderer
+        .render(&mut framebuffer, size, Transform::Normal)
+        .unwrap();
+    let damage = Rectangle::new(
+        (square.loc.x, square.loc.y).into(),
+        (square.size.w, square.size.h).into(),
+    );
+    frame
+        .render_texture_from_to(
+            &source,
+            Rectangle::from_size(Size::from((width as f64, height as f64))),
+            Rectangle::from_size(size),
+            &[damage],
+            &[],
+            Transform::Normal,
+            1.0,
+            None,
+            &[],
+        )
+        .unwrap();
+    frame.finish().unwrap().wait().unwrap();
 }
 
 /// Intel importing an NVIDIA-allocated buffer, without drawing it, is what `dmabuf_imported`
@@ -831,3 +1043,5 @@ fn cross_gpu_intel_import_of_an_nvidia_buffer_without_drawing() {
     let imported = intel.renderer.import_dmabuf(&client, None).is_ok();
     eprintln!("intel imports nvidia LINEAR: {imported}");
 }
+
+

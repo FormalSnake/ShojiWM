@@ -12,13 +12,17 @@
 //! - Intel's Mesa (iris) aborts the process when it draws a texture imported from an
 //!   NVIDIA-allocated buffer, LINEAR included: the execbuf keeps failing with ENOMEM.
 //!
-//! So the buffer's own GPU, which always imports what it allocated, draws it and reads it back,
-//! and the output's GPU uploads the pixels into a texture of its own (`Readback`). Drawing it
-//! on Intel into a LINEAR buffer at a pitch NVIDIA reads instead measured twice as slow for a
-//! whole 2560x1440 buffer. A LINEAR buffer from a device no GPU here drove is read through a
-//! CPU mapping (`Mapped`) where NVIDIA would misread its pitch. The copy is kept per surface
-//! and GPU, redone on commit for the damage only, and handed to smithay's surface state as
-//! that renderer's texture, so every render element path draws it unchanged.
+//! So between Intel and NVIDIA the buffer's own GPU, which always imports what it allocated,
+//! draws it into a LINEAR buffer Intel's GBM allocates at a pitch NVIDIA reads, and the
+//! output's GPU draws that into a texture of its own (`Shared`), each GPU waiting on the
+//! other's fence. Intel allocates it in both directions: iris never draws a buffer NVIDIA
+//! allocated, while NVIDIA renders into and samples Intel's. Should that buffer not allocate,
+//! import or read back the same on both GPUs, the surface falls back to drawing on its own
+//! GPU, reading back and uploading (`Readback`), as other GPU pairs always do. A LINEAR buffer
+//! from a device no GPU here drove is read through a CPU mapping (`Mapped`) where NVIDIA would
+//! misread its pitch. The copy is kept per surface and GPU, redone on commit for the damage
+//! only, and handed to smithay's surface state as that renderer's texture, so every render
+//! element path draws it unchanged.
 
 use std::{
     collections::HashMap,
@@ -31,14 +35,15 @@ use smithay::{
     backend::{
         allocator::{
             Buffer as _, Fourcc, Modifier,
-            dmabuf::{Dmabuf, DmabufMappingMode, DmabufSyncFlags},
+            dmabuf::{AsDmabuf, Dmabuf, DmabufFlags, DmabufMappingMode, DmabufSyncFlags},
             format::has_alpha,
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
-        drm::DrmNode,
+        drm::{DrmDeviceFd, DrmNode},
         renderer::{
             Bind, Color32F, ContextId, DebugFlags, ExportMem, Frame, ImportDma, ImportMem,
             Offscreen, Renderer, RendererSuper, TextureFilter,
-            gles::{GlesError, GlesFrame, GlesRenderer, GlesTarget, GlesTexture},
+            gles::{GlesError, GlesFrame, GlesMapping, GlesRenderer, GlesTarget, GlesTexture},
             sync::SyncPoint,
             utils::{CommitCounter, RendererSurfaceStateUserData, import_surface},
         },
@@ -71,6 +76,8 @@ impl Vendor {
 pub(crate) enum Path {
     /// The renderer imports the client's dmabuf itself.
     Direct,
+    /// The owner GPU draws it into a LINEAR buffer both GPUs import; the target draws that.
+    Shared,
     /// The owner GPU draws it and reads it back; the target uploads the pixels.
     Readback,
     /// The CPU reads the LINEAR buffer through a mapping; the target uploads the pixels.
@@ -110,10 +117,18 @@ pub(crate) fn path(
         (None, _) => Path::Direct,
         (Some(Vendor::Intel), Vendor::Nvidia) => match linear {
             Some(plane) if nvidia_reads_pitch(plane) => Path::Direct,
-            _ => Path::Readback,
+            _ => Path::Shared,
         },
         (Some(_), _) => Path::Readback,
     }
+}
+
+/// The width a shared buffer is allocated at. NVIDIA reads a LINEAR pitch correctly only at
+/// a multiple of `NVIDIA_LINEAR_PITCH_ALIGN` bytes; padding to 16 pixels (64 bytes) keeps it
+/// there whatever Mesa adds.
+fn shared_width(width: i32) -> i32 {
+    const PIXELS: i32 = 16;
+    (width + PIXELS - 1) / PIXELS * PIXELS
 }
 
 /// The GPU that exported a dmabuf, from the exporter name the kernel gives it
@@ -180,12 +195,52 @@ pub(crate) struct GpuCopy {
     owner_texture: Option<GlesTexture>,
     /// CPU side, a whole buffer of the copy's format (`Readback`, `Mapped`).
     pixels: Vec<u8>,
+    /// The buffer both GPUs import (`Shared`).
+    shared: Option<SharedBuffer>,
+    /// A read the owner queued when the client committed (`Readback`).
+    queued: Option<QueuedRead>,
+    /// What `gpu_memory` counts for this copy.
+    bytes: u64,
+}
+
+impl Drop for GpuCopy {
+    fn drop(&mut self) {
+        crate::backend::gpu_memory::cross_gpu_copy_freed(self.bytes);
+    }
+}
+
+/// The owner's read of a commit's damage, queued at commit so the frame that uploads it
+/// finds it done.
+struct QueuedRead {
+    /// The commit it reads, and the one the copy held when it was queued: the damage between.
+    commit: CommitCounter,
+    since: Option<CommitCounter>,
+    region: Rectangle<i32, BufferCoord>,
+    mapping: GlesMapping,
+}
+
+/// A LINEAR buffer Intel's GBM allocated, which the owner GPU draws the client's buffer into
+/// and the target GPU draws from.
+struct SharedBuffer {
+    /// At `shared_width`: what the owner binds.
+    padded: Dmabuf,
+    /// The same plane at the client's size: what the target imports.
+    narrowed: Dmabuf,
+    /// The target's last draw from it, which the owner's next draw into it waits for.
+    read: Option<SyncPoint>,
 }
 
 /// Every copy of one surface, by target GPU. Lives in the surface's data map, so it goes
 /// with the surface.
 #[derive(Default)]
-pub(crate) struct SurfaceCopies(Mutex<HashMap<DrmNode, GpuCopy>>);
+pub(crate) struct SurfaceCopies(Mutex<Copies>);
+
+#[derive(Default)]
+struct Copies {
+    by_target: HashMap<DrmNode, GpuCopy>,
+    /// Targets a shared buffer failed for: the surface is read back for them instead.
+    unshared: std::collections::HashSet<DrmNode>,
+}
 
 fn whole(size: Size<i32, BufferCoord>) -> Rectangle<i32, BufferCoord> {
     Rectangle::from_size(size)
@@ -253,6 +308,7 @@ impl GpuCopy {
             size,
             false,
         )?;
+        crate::backend::gpu_memory::cross_gpu_copy_made(bytes as u64);
         Ok(Self {
             owner,
             size,
@@ -262,6 +318,90 @@ impl GpuCopy {
             texture,
             owner_texture: None,
             pixels: Vec::new(),
+            shared: None,
+            queued: None,
+            bytes: bytes as u64,
+        })
+    }
+
+    /// A `Shared` copy: the buffer allocated by `allocator` (Intel's GBM), bound by the owner
+    /// and imported by the target once, and the target's own texture.
+    fn new_shared(
+        owner_renderer: &mut GlesRenderer,
+        target: &mut GlesRenderer,
+        allocator: &GbmDevice<DrmDeviceFd>,
+        owner: Option<DrmNode>,
+        size: Size<i32, BufferCoord>,
+        format: Fourcc,
+    ) -> Result<Self, GlesError> {
+        let bytes = copy_bytes(size).ok_or(GlesError::UnexpectedSize)?;
+        let width = shared_width(size.w);
+        let code = if has_alpha(format) {
+            Fourcc::Argb8888
+        } else {
+            Fourcc::Xrgb8888
+        };
+        let flags = GbmBufferFlags::RENDERING | GbmBufferFlags::LINEAR;
+        let buffer = GbmAllocator::new(allocator.clone(), flags)
+            .create_buffer_with_flags(
+                width as u32,
+                size.h as u32,
+                code,
+                &[Modifier::Linear],
+                flags,
+            )
+            .map_err(|_| GlesError::FramebufferBindingError)?;
+        let exported = buffer
+            .export()
+            .map_err(|_| GlesError::FramebufferBindingError)?;
+        let (Some(fd), Some(pitch), Some(offset)) = (
+            exported.handles().next(),
+            exported.strides().next(),
+            exported.offsets().next(),
+        ) else {
+            return Err(GlesError::UnsupportedPixelLayout);
+        };
+        if !pitch.is_multiple_of(NVIDIA_LINEAR_PITCH_ALIGN)
+            || !offset.is_multiple_of(NVIDIA_LINEAR_PITCH_ALIGN)
+        {
+            return Err(GlesError::UnsupportedPixelLayout);
+        }
+        // GBM exports a buffer made with the LINEAR flag as INVALID, which NVIDIA reads as
+        // its own block linear layout, so both are named LINEAR.
+        let plane = |w: i32| -> Result<Dmabuf, GlesError> {
+            let mut builder =
+                Dmabuf::builder((w, size.h), code, Modifier::Linear, DmabufFlags::empty());
+            builder.add_plane(
+                fd.try_clone_to_owned()
+                    .map_err(|_| GlesError::UnsupportedPixelLayout)?,
+                offset,
+                pitch,
+            );
+            builder.build().ok_or(GlesError::UnsupportedPixelLayout)
+        };
+        let mut padded = plane(width)?;
+        let narrowed = plane(size.w)?;
+        drop(owner_renderer.bind(&mut padded)?);
+        target.import_dmabuf(&narrowed, None)?;
+        let texture: GlesTexture = Offscreen::create_buffer(target, format, size)?;
+        let held = bytes as u64 + u64::from(pitch) * size.h as u64;
+        crate::backend::gpu_memory::cross_gpu_copy_made(held);
+        Ok(Self {
+            owner,
+            size,
+            format,
+            path: Path::Shared,
+            commit: None,
+            texture,
+            owner_texture: None,
+            pixels: Vec::new(),
+            shared: Some(SharedBuffer {
+                padded,
+                narrowed,
+                read: None,
+            }),
+            queued: None,
+            bytes: held,
         })
     }
 
@@ -282,6 +422,7 @@ impl GpuCopy {
         target: &mut GlesRenderer,
         client: &Dmabuf,
         damage: &[Rectangle<i32, BufferCoord>],
+        commit: CommitCounter,
     ) -> Result<(), GlesError> {
         let damage = damage
             .iter()
@@ -291,19 +432,93 @@ impl GpuCopy {
             return Ok(());
         }
         match (self.path, owner) {
-            (Path::Readback, Some(owner)) => self.read_back(owner, target, client, &damage),
+            (Path::Shared, Some(owner)) => self.through_shared(owner, target, client, &damage),
+            (Path::Readback, Some(owner)) => {
+                self.read_back(owner, target, client, &damage, commit)
+            }
             (Path::Mapped, None) => self.map(target, client, &damage),
             _ => Err(GlesError::UnsupportedPixelLayout),
         }
     }
 
-    fn read_back(
+    /// The owner draws `damage` of `client` into the shared buffer, and the target, once the
+    /// owner's fence has signalled, draws the same damage of it into its own texture. Neither
+    /// waits on the CPU where both drivers export and import native fences.
+    fn through_shared(
         &mut self,
         owner: &mut GlesRenderer,
         target: &mut GlesRenderer,
         client: &Dmabuf,
         damage: &[Rectangle<i32, BufferCoord>],
     ) -> Result<(), GlesError> {
+        let shared = self
+            .shared
+            .as_mut()
+            .ok_or(GlesError::UnsupportedPixelLayout)?;
+        if let Some(read) = shared.read.take() {
+            owner.wait(&read)?;
+        }
+        let source = owner.import_dmabuf(client, None)?;
+        let physical = damage.iter().copied().map(to_physical).collect::<Vec<_>>();
+        let written = {
+            let mut framebuffer = owner.bind(&mut shared.padded)?;
+            draw_replacing(owner, &mut framebuffer, self.size, &source, &physical)?
+        };
+        target.wait(&written)?;
+        let imported = target.import_dmabuf(&shared.narrowed, None)?;
+        let mut texture = self.texture.clone();
+        let mut framebuffer = target.bind(&mut texture)?;
+        shared.read = Some(draw_replacing(
+            target,
+            &mut framebuffer,
+            self.size,
+            &imported,
+            &physical,
+        )?);
+        Ok(())
+    }
+
+    /// Whether the target's texture holds what the owner drew, compared over the last rows,
+    /// where a misread pitch has drifted furthest. Blocks on both GPUs, so it runs once.
+    fn shared_matches(
+        &mut self,
+        owner: &mut GlesRenderer,
+        target: &mut GlesRenderer,
+    ) -> Result<bool, GlesError> {
+        let shared = self
+            .shared
+            .as_mut()
+            .ok_or(GlesError::UnsupportedPixelLayout)?;
+        let rows = self.size.h.min(64);
+        let region = Rectangle::new((0, self.size.h - rows).into(), (self.size.w, rows).into());
+        let mut texture = self.texture.clone();
+        let framebuffer = target.bind(&mut texture)?;
+        let mapping = target.copy_framebuffer(&framebuffer, region, Fourcc::Abgr8888)?;
+        let drawn = target.map_texture(&mapping)?.to_vec();
+        drop(framebuffer);
+        let framebuffer = owner.bind(&mut shared.padded)?;
+        let mapping = owner.copy_framebuffer(&framebuffer, region, Fourcc::Abgr8888)?;
+        let written = owner.map_texture(&mapping)?;
+        // An opaque buffer's fourth byte is undefined.
+        let opaque = !has_alpha(self.format);
+        Ok(drawn.len() == written.len()
+            && drawn
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(written.as_chunks::<4>().0)
+                .all(|(a, b)| a[..3] == b[..3] && (opaque || a[3] == b[3])))
+    }
+
+    /// The owner draws `damage` of `client` and queues the read of its bounding box into a
+    /// pixel buffer, flushed so the GPU starts on it; mapping it later waits only for what is
+    /// left of the read.
+    fn queue_read(
+        &mut self,
+        owner: &mut GlesRenderer,
+        client: &Dmabuf,
+        damage: &[Rectangle<i32, BufferCoord>],
+    ) -> Result<(Rectangle<i32, BufferCoord>, GlesMapping), GlesError> {
         let source = owner.import_dmabuf(client, None)?;
         if self.owner_texture.is_none() {
             self.owner_texture = Some(Offscreen::<GlesTexture>::create_buffer(
@@ -311,6 +526,13 @@ impl GpuCopy {
                 self.format,
                 self.size,
             )?);
+            let bytes = crate::backend::gpu_memory::texture_bytes(
+                self.size.w,
+                self.size.h,
+                Some(self.format),
+            );
+            self.bytes += bytes;
+            crate::backend::gpu_memory::cross_gpu_copy_made(bytes);
         }
         let mut drawn = self
             .owner_texture
@@ -322,6 +544,27 @@ impl GpuCopy {
         // The read below is ordered after the draw in the same context.
         let _ = draw_replacing(owner, &mut framebuffer, self.size, &source, &physical)?;
         let mapping = owner.copy_framebuffer(&framebuffer, region, self.format)?;
+        drop(framebuffer);
+        owner.with_context(|gl| unsafe { gl.Flush() })?;
+        Ok((region, mapping))
+    }
+
+    fn read_back(
+        &mut self,
+        owner: &mut GlesRenderer,
+        target: &mut GlesRenderer,
+        client: &Dmabuf,
+        damage: &[Rectangle<i32, BufferCoord>],
+        commit: CommitCounter,
+    ) -> Result<(), GlesError> {
+        let queued = self
+            .queued
+            .take()
+            .filter(|queued| queued.commit == commit && queued.since == self.commit);
+        let (region, mapping) = match queued {
+            Some(queued) => (queued.region, queued.mapping),
+            None => self.queue_read(owner, client, damage)?,
+        };
         let bytes = owner.map_texture(&mapping)?;
         self.upload(target, region, bytes, region.size.w as usize * 4)
     }
@@ -441,8 +684,16 @@ pub(crate) struct Gpus<'a> {
     pub target_node: DrmNode,
     pub target_vendor: Vendor,
     pub target: &'a mut GlesRenderer,
-    /// Every other GPU: node, vendor and renderer.
-    pub others: Vec<(DrmNode, Vendor, &'a mut GlesRenderer)>,
+    pub target_gbm: &'a GbmDevice<DrmDeviceFd>,
+    /// Every other GPU.
+    pub others: Vec<OtherGpu<'a>>,
+}
+
+pub(crate) struct OtherGpu<'a> {
+    pub node: DrmNode,
+    pub vendor: Vendor,
+    pub renderer: &'a mut GlesRenderer,
+    pub gbm: &'a GbmDevice<DrmDeviceFd>,
 }
 
 /// What a prepare pass did, for the log and the probes.
@@ -479,6 +730,7 @@ pub(crate) fn prepare_surface(gpus: &mut Gpus<'_>, states: &SurfaceData, prepare
                 .0
                 .lock()
                 .unwrap()
+                .by_target
                 .get(&gpus.target_node)
                 .and_then(|copy| copy.commit)
         });
@@ -486,47 +738,78 @@ pub(crate) fn prepare_surface(gpus: &mut Gpus<'_>, states: &SurfaceData, prepare
         (dmabuf, commit, damage)
     };
     let owner_node = dmabuf.node();
-    let owner =
-        owner_node.and_then(|node| gpus.others.iter().position(|(other, ..)| *other == node));
-    let owner_vendor = owner.map(|index| gpus.others[index].1);
-    let path = path(
+    let owner = owner_node.and_then(|node| gpus.others.iter().position(|gpu| gpu.node == node));
+    let owner_vendor = owner.map(|index| gpus.others[index].vendor);
+    let chosen = path(
         owner_vendor,
         owner_node == Some(gpus.target_node),
         gpus.target_vendor,
         linear_plane(&dmabuf),
     );
-    let Some(format) = copy_format(dmabuf.format().code, path).filter(|_| path != Path::Direct)
-    else {
+    if chosen == Path::Direct {
         return;
-    };
+    }
     let started = Instant::now();
     let size: Size<i32, BufferCoord> = (dmabuf.width() as i32, dmabuf.height() as i32).into();
     let copies = states
         .data_map
         .get_or_insert_threadsafe(SurfaceCopies::default);
     let mut copies = copies.0.lock().unwrap();
-    let result = (|| {
-        let target_node = gpus.target_node;
-        if !copies
-            .get(&target_node)
-            .is_some_and(|copy| copy.fits(owner_node, path, size, format))
-        {
-            let copy = GpuCopy::new(gpus.target, owner_node, path, size, format)?;
-            copies.insert(target_node, copy);
+    let target_node = gpus.target_node;
+    let path = match chosen {
+        Path::Shared if copies.unshared.contains(&target_node) => Path::Readback,
+        path => path,
+    };
+    let Some(format) = copy_format(dmabuf.format().code, path) else {
+        return;
+    };
+    let (mut owner_renderer, owner_gbm) = match owner {
+        Some(index) => {
+            let gpu = &mut gpus.others[index];
+            (Some(&mut *gpu.renderer), Some(gpu.gbm))
         }
-        let copy = copies
-            .get_mut(&target_node)
-            .expect("the copy was just made");
-        let damage = if copy.commit.is_none() {
-            vec![whole(size)]
-        } else {
-            damage
+        None => (None, None),
+    };
+    let allocator = match owner_vendor {
+        Some(Vendor::Intel) => owner_gbm,
+        _ => Some(gpus.target_gbm),
+    };
+    let request = |path, format| CopyRequest {
+        target_node,
+        owner_node,
+        path,
+        size,
+        format,
+        commit,
+        damage: damage.clone(),
+    };
+    let mut result = copy_into(
+        &mut copies.by_target,
+        request(path, format),
+        owner_renderer.as_deref_mut(),
+        gpus.target,
+        allocator,
+        &dmabuf,
+    );
+    let mut path = path;
+    if let Err(error) = &result
+        && path == Path::Shared
+    {
+        tracing::warn!(?owner_node, target = ?target_node, ?error, "a buffer shared with another GPU failed for this surface; reading it back instead");
+        copies.unshared.insert(target_node);
+        path = Path::Readback;
+        result = match copy_format(dmabuf.format().code, path) {
+            Some(format) => copy_into(
+                &mut copies.by_target,
+                request(path, format),
+                owner_renderer,
+                gpus.target,
+                allocator,
+                &dmabuf,
+            ),
+            None => Err(GlesError::UnsupportedPixelLayout),
         };
-        let owner = owner.map(|index| &mut *gpus.others[index].2);
-        copy.update(owner, gpus.target, &dmabuf, &damage)?;
-        copy.commit = Some(commit);
-        Ok::<_, GlesError>(copy.texture.clone())
-    })();
+    }
     match result {
         Ok(texture) => {
             drop(copies);
@@ -538,44 +821,207 @@ pub(crate) fn prepare_surface(gpus: &mut Gpus<'_>, states: &SurfaceData, prepare
             prepared.copies += 1;
         }
         Err(error) => {
-            copies.remove(&gpus.target_node);
+            copies.by_target.remove(&target_node);
             prepared.failures += 1;
-            tracing::warn!(?path, ?owner_node, target = ?gpus.target_node, ?error, "copying a client buffer for another GPU failed");
+            tracing::warn!(?path, ?owner_node, target = ?target_node, ?error, "copying a client buffer for another GPU failed");
         }
     }
     prepared.spent += started.elapsed();
 }
 
-/// For the probes: `client` copied for `target` the way a surface's buffer is.
+/// Queues the owner GPU's read of `states`' new commit for every GPU its surface is read
+/// back for, so the frames that upload it do not wait on the draw and the read. A surface no
+/// other GPU has shown yet is left to its first frame.
+pub(crate) fn queue_readbacks(owners: &mut [(DrmNode, &mut GlesRenderer)], states: &SurfaceData) {
+    let Some(copies) = states.data_map.get::<SurfaceCopies>() else {
+        return;
+    };
+    let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+        return;
+    };
+    let data = data.lock().unwrap();
+    let Some(dmabuf) = data
+        .buffer()
+        .and_then(|buffer| smithay::wayland::dmabuf::get_dmabuf(buffer).ok())
+    else {
+        return;
+    };
+    let Some(owner_node) = dmabuf.node() else {
+        return;
+    };
+    let Some((_, owner)) = owners.iter_mut().find(|(node, _)| *node == owner_node) else {
+        return;
+    };
+    let size: Size<i32, BufferCoord> = (dmabuf.width() as i32, dmabuf.height() as i32).into();
+    let commit = data.current_commit();
+    let mut copies = copies.0.lock().unwrap();
+    for copy in copies.by_target.values_mut() {
+        if copy.path != Path::Readback
+            || copy.owner != Some(owner_node)
+            || copy.size != size
+            || copy.commit.is_none()
+            || copy.commit == Some(commit)
+        {
+            continue;
+        }
+        let damage = data
+            .damage_since(copy.commit)
+            .iter()
+            .filter_map(|rect| rect.intersection(whole(size)))
+            .collect::<Vec<_>>();
+        if damage.is_empty() {
+            continue;
+        }
+        match copy.queue_read(owner, dmabuf, &damage) {
+            Ok((region, mapping)) => {
+                copy.queued = Some(QueuedRead {
+                    commit,
+                    since: copy.commit,
+                    region,
+                    mapping,
+                })
+            }
+            Err(error) => tracing::debug!(?error, "queueing a cross-GPU read failed"),
+        }
+    }
+}
+
+struct CopyRequest<K> {
+    target_node: K,
+    owner_node: Option<DrmNode>,
+    path: Path,
+    size: Size<i32, BufferCoord>,
+    format: Fourcc,
+    commit: CommitCounter,
+    damage: Vec<Rectangle<i32, BufferCoord>>,
+}
+
+/// Brings the copy in `copies` for the request's target up to its commit, made anew when the
+/// buffer's owner, path, size or format changed, and returns its texture. A new shared copy
+/// is checked once against what the owner drew; a mismatch is an error.
+fn copy_into<K: Copy + Eq + std::hash::Hash>(
+    copies: &mut HashMap<K, GpuCopy>,
+    request: CopyRequest<K>,
+    mut owner: Option<&mut GlesRenderer>,
+    target: &mut GlesRenderer,
+    allocator: Option<&GbmDevice<DrmDeviceFd>>,
+    dmabuf: &Dmabuf,
+) -> Result<GlesTexture, GlesError> {
+    let CopyRequest {
+        target_node,
+        owner_node,
+        path,
+        size,
+        format,
+        commit,
+        damage,
+    } = request;
+    let previous = copies.get(&target_node);
+    let fresh = !previous.is_some_and(|copy| copy.fits(owner_node, path, size, format));
+    // A resize keeps a pair already checked.
+    let check = fresh && path == Path::Shared && !previous.is_some_and(|copy| copy.path == path);
+    if fresh {
+        let copy = match (path, owner.as_deref_mut(), allocator) {
+            (Path::Shared, Some(owner), Some(allocator)) => {
+                GpuCopy::new_shared(owner, target, allocator, owner_node, size, format)?
+            }
+            (Path::Shared, ..) => return Err(GlesError::UnsupportedPixelLayout),
+            _ => GpuCopy::new(target, owner_node, path, size, format)?,
+        };
+        copies.insert(target_node, copy);
+    }
+    let copy = copies
+        .get_mut(&target_node)
+        .expect("the copy was just made");
+    let damage = if copy.commit.is_none() {
+        vec![whole(size)]
+    } else {
+        damage
+    };
+    copy.update(owner.as_deref_mut(), target, dmabuf, &damage, commit)?;
+    if check
+        && let Some(owner) = owner
+        && !copy.shared_matches(owner, target)?
+    {
+        return Err(GlesError::UnsupportedPixelLayout);
+    }
+    copy.commit = Some(commit);
+    Ok(copy.texture.clone())
+}
+
+/// For the probes: `client` copied for `target` the way a surface's buffer is, `previous`
+/// brought up to date when it still fits.
 #[cfg(test)]
 pub(crate) fn copy_for_probe(
     owner: Option<&mut GlesRenderer>,
     target: &mut GlesRenderer,
+    allocator: Option<&GbmDevice<DrmDeviceFd>>,
     path: Path,
     client: &Dmabuf,
     damage: Option<&[Rectangle<i32, BufferCoord>]>,
     previous: Option<GpuCopy>,
 ) -> Result<GpuCopy, GlesError> {
     let size: Size<i32, BufferCoord> = (client.width() as i32, client.height() as i32).into();
-    let mut copy = match previous {
-        Some(copy) => copy,
-        None => GpuCopy::new(
-            target,
-            None,
+    let format =
+        copy_format(client.format().code, path).ok_or(GlesError::UnsupportedPixelLayout)?;
+    let mut commit = previous
+        .as_ref()
+        .and_then(|copy| copy.commit)
+        .unwrap_or_default();
+    commit.increment();
+    let mut copies = HashMap::new();
+    if let Some(copy) = previous {
+        copies.insert((), copy);
+    }
+    copy_into(
+        &mut copies,
+        CopyRequest {
+            target_node: (),
+            owner_node: None,
             path,
             size,
-            copy_format(client.format().code, path).ok_or(GlesError::UnsupportedPixelLayout)?,
-        )?,
-    };
-    let full = [whole(size)];
-    copy.update(owner, target, client, damage.unwrap_or(&full))?;
-    Ok(copy)
+            format,
+            commit,
+            damage: damage.map_or_else(|| vec![whole(size)], <[_]>::to_vec),
+        },
+        owner,
+        target,
+        allocator,
+        client,
+    )?;
+    Ok(copies.remove(&()).expect("the copy was kept"))
 }
 
 #[cfg(test)]
 impl GpuCopy {
     pub(crate) fn texture(&self) -> &GlesTexture {
         &self.texture
+    }
+
+    /// The owner's read of the client's next commit over `damage` queued, as a commit queues it.
+    pub(crate) fn queue_for_probe(
+        &mut self,
+        owner: &mut GlesRenderer,
+        client: &Dmabuf,
+        damage: &[Rectangle<i32, BufferCoord>],
+    ) -> Result<(), GlesError> {
+        let mut commit = self.commit.unwrap_or_default();
+        commit.increment();
+        let (region, mapping) = self.queue_read(owner, client, damage)?;
+        self.queued = Some(QueuedRead {
+            commit,
+            since: self.commit,
+            region,
+            mapping,
+        });
+        Ok(())
+    }
+
+    /// Blocks until the target GPU has drawn the last update of a shared copy.
+    pub(crate) fn wait_drawn(&self) {
+        if let Some(read) = self.shared.as_ref().and_then(|shared| shared.read.as_ref()) {
+            read.wait().unwrap();
+        }
     }
 }
 
@@ -608,15 +1054,15 @@ mod tests {
     }
 
     #[test]
-    fn intel_linear_at_a_pitch_nvidia_rounds_down_is_copied_by_intel() {
+    fn intel_linear_at_a_pitch_nvidia_rounds_down_is_shared_by_intel() {
         // 193 and 540 pixels wide: Mesa's tight pitch.
         assert_eq!(
             path(INTEL, false, Vendor::Nvidia, plane(772)),
-            Path::Readback
+            Path::Shared
         );
         assert_eq!(
             path(INTEL, false, Vendor::Nvidia, plane(2160)),
-            Path::Readback
+            Path::Shared
         );
         assert_eq!(
             path(
@@ -628,13 +1074,13 @@ mod tests {
                     offset: 16
                 })
             ),
-            Path::Readback
+            Path::Shared
         );
     }
 
     #[test]
-    fn intel_tiled_is_copied_by_intel_for_nvidia() {
-        assert_eq!(path(INTEL, false, Vendor::Nvidia, None), Path::Readback);
+    fn intel_tiled_is_shared_by_intel_for_nvidia() {
+        assert_eq!(path(INTEL, false, Vendor::Nvidia, None), Path::Shared);
     }
 
     #[test]
@@ -661,6 +1107,15 @@ mod tests {
         assert_eq!(path(None, false, Vendor::Nvidia, plane(1024)), Path::Direct);
         assert_eq!(path(None, false, Vendor::Nvidia, None), Path::Direct);
         assert_eq!(path(None, false, Vendor::Intel, plane(772)), Path::Direct);
+    }
+
+    #[test]
+    fn a_shared_buffer_is_wide_enough_for_a_pitch_nvidia_reads() {
+        for width in [1, 193, 1366, 2559, 2560] {
+            let padded = shared_width(width);
+            assert!(padded >= width && padded - width < 16);
+            assert!((padded as u32 * 4).is_multiple_of(NVIDIA_LINEAR_PITCH_ALIGN));
+        }
     }
 
     #[test]

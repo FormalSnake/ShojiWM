@@ -754,6 +754,22 @@ impl CompositorHandler for ShojiWM {
             layer_shell::LayerCommitDamage::Whole
         };
         on_commit_buffer_handler::<Self>(surface);
+        if self.tty_backends.len() > 1 {
+            let mut owners = self
+                .tty_backends
+                .iter_mut()
+                .map(|(node, backend)| (*node, &mut backend.renderer))
+                .collect::<Vec<_>>();
+            smithay::wayland::compositor::with_surface_tree_downward(
+                surface,
+                (),
+                |_, _, _| smithay::wayland::compositor::TraversalAction::DoChildren(()),
+                |_, states, _| {
+                    crate::backend::tty::foreign_buffer::queue_readbacks(&mut owners, states)
+                },
+                |_, _, _| true,
+            );
+        }
         if let Some((window, source_damage)) = pending_source_damage {
             self.window_scene_generation = self.window_scene_generation.wrapping_add(1);
             window.on_commit();

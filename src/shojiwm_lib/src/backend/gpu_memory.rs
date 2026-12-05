@@ -276,6 +276,21 @@ impl AllocationRetry {
     }
 }
 
+static CROSS_GPU_COPY_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A client buffer's copy for another GPU (`tty::foreign_buffer`) now holds `bytes`.
+pub fn cross_gpu_copy_made(bytes: u64) {
+    CROSS_GPU_COPY_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn cross_gpu_copy_freed(bytes: u64) {
+    CROSS_GPU_COPY_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn cross_gpu_copy_bytes() -> u64 {
+    CROSS_GPU_COPY_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn bytes_per_pixel(format: Option<Fourcc>) -> u64 {
     match format {
         Some(
@@ -311,6 +326,8 @@ pub struct MemoryReport {
     pub outputs: Vec<OutputMemory>,
     pub snapshot_bytes: u64,
     pub motion_blur_bytes: u64,
+    /// Client buffers copied for the GPU of the output they show on, both GPUs' sides.
+    pub cross_gpu_copy_bytes: u64,
 }
 
 impl MemoryReport {
@@ -321,6 +338,7 @@ impl MemoryReport {
             .sum::<u64>()
             + self.snapshot_bytes
             + self.motion_blur_bytes
+            + self.cross_gpu_copy_bytes
     }
 }
 
@@ -343,9 +361,10 @@ impl fmt::Display for MemoryReport {
         }
         write!(
             f,
-            "snapshots {:.1} MiB, motion blur {:.1} MiB, total {:.1} MiB",
+            "snapshots {:.1} MiB, motion blur {:.1} MiB, cross-GPU copies {:.1} MiB, total {:.1} MiB",
             mib(self.snapshot_bytes),
             mib(self.motion_blur_bytes),
+            mib(self.cross_gpu_copy_bytes),
             mib(self.total_bytes()),
         )
     }
@@ -587,8 +606,9 @@ mod tests {
             }],
             snapshot_bytes: 10,
             motion_blur_bytes: 20,
+            cross_gpu_copy_bytes: 40,
         };
-        assert_eq!(report.total_bytes(), 2560 * 1440 * 16 + 100 * 100 * 8 + 30);
+        assert_eq!(report.total_bytes(), 2560 * 1440 * 16 + 100 * 100 * 8 + 70);
         assert!(report.to_string().contains("DP-1: swapchain 4x 56.2 MiB"));
     }
 }

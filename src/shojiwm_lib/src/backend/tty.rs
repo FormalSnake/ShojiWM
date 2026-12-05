@@ -890,6 +890,7 @@ fn gpu_memory_report(state: &mut ShojiWM) -> crate::backend::gpu_memory::MemoryR
         .values_mut()
         .map(|backend| crate::backend::motion_blur::copies_bytes(&mut backend.renderer))
         .sum();
+    report.cross_gpu_copy_bytes = crate::backend::gpu_memory::cross_gpu_copy_bytes();
     report
 }
 
@@ -4320,7 +4321,7 @@ fn prepare_foreign_buffers(
 }
 
 fn prepare_foreign_roots(state: &mut ShojiWM, target: DrmNode, roots: &[SampledRoot], label: &str) {
-    use foreign_buffer::{Gpus, Prepared, Vendor, prepare_surface};
+    use foreign_buffer::{Gpus, OtherGpu, Prepared, Vendor, prepare_surface};
     if state.tty_backends.len() < 2 {
         return;
     }
@@ -4329,18 +4330,24 @@ fn prepare_foreign_roots(state: &mut ShojiWM, target: DrmNode, roots: &[SampledR
     for (node, backend) in state.tty_backends.iter_mut() {
         let vendor = Vendor::of_driver(backend.driver.as_deref());
         if *node == target {
-            target_backend = Some((vendor, &mut backend.renderer));
+            target_backend = Some((vendor, &mut backend.renderer, &backend.gbm));
         } else {
-            others.push((*node, vendor, &mut backend.renderer));
+            others.push(OtherGpu {
+                node: *node,
+                vendor,
+                renderer: &mut backend.renderer,
+                gbm: &backend.gbm,
+            });
         }
     }
-    let Some((target_vendor, target_renderer)) = target_backend else {
+    let Some((target_vendor, target_renderer, target_gbm)) = target_backend else {
         return;
     };
     let mut gpus = Gpus {
         target_node: target,
         target_vendor,
         target: target_renderer,
+        target_gbm,
         others,
     };
     let mut prepared = Prepared::default();
