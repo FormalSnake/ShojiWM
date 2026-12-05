@@ -1844,6 +1844,13 @@ struct SurfaceData {
     power_cleared: bool,
     /// Bumped on every power change; retires the powered-off frame callback timer.
     power_generation: u64,
+    /// The `session_lock_generation` of the last lock whose frame this output presented.
+    lock_shown_generation: u64,
+    /// A frame failed while a lock had not shown here yet: the CRTC is switched off (in
+    /// `frame_finish` if a flip was in flight) and stays off until a frame presents.
+    lock_blank_requested: bool,
+    /// The lock generation of a frame drawn under the lock and queued, until it presents.
+    lock_frame_generation: Option<u64>,
     dmabuf_feedback: SurfaceDmabufFeedback,
     /// Set when this output hangs off another GPU than the one clients render with; see
     /// `CrossGpuTarget`.
@@ -2176,6 +2183,9 @@ impl SurfaceData {
             powered_off: false,
             power_cleared: false,
             power_generation: 0,
+            lock_shown_generation: 0,
+            lock_blank_requested: false,
+            lock_frame_generation: None,
             dmabuf_feedback,
             cross_gpu,
         }
@@ -4424,6 +4434,22 @@ fn frame_finish(
     surface.queued_at = None;
     surface.queued_cpu_duration = Duration::ZERO;
     surface.skipped_while_pending_count = 0;
+    if surface.lock_blank_requested && !surface.power_cleared && !surface.powered_off {
+        // The flip that was in flight held a frame from before the lock.
+        surface.lock_frame_generation = None;
+        clear_powered_off_surface(surface);
+        surface.redraw_state = TtyRedrawState::Queued;
+        state.schedule_redraw();
+        return;
+    }
+    if surface.ahead_submit.is_none() && surface.deferred_submit.is_none() {
+        // The flip that completed carries the newest frame committed, so a frame drawn
+        // under the current lock, if one was queued, is on screen.
+        surface.lock_blank_requested = false;
+        if let Some(generation) = surface.lock_frame_generation.take() {
+            surface.lock_shown_generation = generation;
+        }
+    }
     if surface.powered_off {
         // The flip that was in flight at power-off is done; the CRTC can go dark now. No
         // follow-up render: the powered-off frame callback timer keeps clients going.
@@ -5832,6 +5858,23 @@ fn render_surface(
     node: DrmNode,
     crtc: crtc::Handle,
 ) -> Result<RenderSurfaceOutcome, Box<dyn std::error::Error>> {
+    let locked = state.session_lock_active;
+    let lock_generation = state.session_lock_generation;
+    if let Some(surface) = state
+        .tty_backends
+        .get_mut(&node)
+        .and_then(|backend| backend.surfaces.get_mut(&crtc))
+        && surface.lock_blank_requested
+        && !surface.powered_off
+    {
+        if !surface.power_cleared {
+            // Switched off once the flip in flight completes (`frame_finish`).
+            return Ok(RenderSurfaceOutcome::Skipped);
+        }
+        // The next frame is drawn under the lock, or after it; either may show.
+        power_on_surface(surface);
+        surface.lock_blank_requested = false;
+    }
     let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         render_surface_frame(state, loop_handle, node, crtc)
     }));
@@ -5841,6 +5884,14 @@ fn render_surface(
                 && let Some(backend) = state.tty_backends.get_mut(&node)
             {
                 backend.render_failures.remove(&crtc);
+                if locked && let Some(surface) = backend.surfaces.get_mut(&crtc) {
+                    if surface.frame_pending {
+                        surface.lock_frame_generation = Some(lock_generation);
+                    } else {
+                        // Nothing to flip: what is on screen already is what the lock draws.
+                        surface.lock_shown_generation = lock_generation;
+                    }
+                }
             }
             Ok(outcome)
         }
@@ -5852,6 +5903,7 @@ fn render_surface(
                 ?err,
                 "tty render failed; dropping the frame and retrying",
             );
+            blank_until_lock_shows(state, node, crtc, false);
             if note_render_failure(state, node, crtc)
                 && let Some(surface) = state
                     .tty_backends
@@ -5869,11 +5921,71 @@ fn render_surface(
                 ?crtc,
                 "tty render panicked; dropping the frame and rebuilding the output",
             );
+            // The rebuild drops the surface with any flip in flight, so it is switched off now.
+            blank_until_lock_shows(state, node, crtc, true);
             if note_render_failure(state, node, crtc) {
                 reset_surface_after_commit_failure(state, node, crtc);
             }
             Ok(RenderSurfaceOutcome::Skipped)
         }
+    }
+}
+
+/// A frame failed on `crtc`. Under a lock that has not shown on it yet, the last frame
+/// presented can be the unlocked desktop, so the output is switched off until a frame
+/// presents. `now` switches it off even under a flip in flight, for a surface about to
+/// be dropped.
+fn blank_until_lock_shows(state: &mut ShojiWM, node: DrmNode, crtc: crtc::Handle, now: bool) {
+    let locked = state.session_lock_active;
+    let lock_generation = state.session_lock_generation;
+    let session_active = state.tty_session_active;
+    let Some(surface) = state
+        .tty_backends
+        .get_mut(&node)
+        .and_then(|backend| backend.surfaces.get_mut(&crtc))
+    else {
+        return;
+    };
+    let lock_shown = surface.lock_shown_generation == lock_generation;
+    if surface.powered_off || !crate::backend::lock_blank::blank_after_failure(locked, lock_shown) {
+        return;
+    }
+    warn!(
+        output = %surface.output.name(),
+        "frame failed before the lock showed; switching the output off until one presents",
+    );
+    surface.lock_blank_requested = true;
+    surface.lock_frame_generation = None;
+    drop_ahead_frame(surface);
+    if surface.deferred_submit.take().is_some() {
+        surface.deferred_submit_generation = surface.deferred_submit_generation.wrapping_add(1);
+        surface.frame_pending = false;
+    }
+    if session_active && !surface.power_cleared && (now || !surface.frame_pending) {
+        clear_powered_off_surface(surface);
+    }
+}
+
+/// Tell the locker the session is locked once no output shows anything from before the
+/// lock: each has presented a frame drawn under it or is switched off.
+pub fn confirm_session_lock_when_shown(state: &mut ShojiWM) {
+    if state.pending_lock_confirmation.is_none() || !state.tty_session_active {
+        return;
+    }
+    let generation = state.session_lock_generation;
+    let shown = state
+        .tty_backends
+        .values()
+        .flat_map(|backend| backend.surfaces.values())
+        .all(|surface| {
+            crate::backend::lock_blank::shows_only_the_lock(
+                surface.power_cleared,
+                surface.lock_shown_generation,
+                generation,
+            )
+        });
+    if shown && let Some(confirmation) = state.pending_lock_confirmation.take() {
+        confirmation.lock();
     }
 }
 
@@ -14446,6 +14558,7 @@ fn reset_surface_after_commit_failure(state: &mut ShojiWM, node: DrmNode, crtc: 
     const MAX_RESETS_PER_WINDOW: u32 = 3;
     const RESET_WINDOW: Duration = Duration::from_secs(10);
 
+    blank_until_lock_shows(state, node, crtc, true);
     let Some(backend) = state.tty_backends.get_mut(&node) else {
         return;
     };
@@ -14527,6 +14640,7 @@ fn reset_surface_after_commit_failure(state: &mut ShojiWM, node: DrmNode, crtc: 
 /// and connected again at the next change of its device or session resume
 /// (`unpark_retired_connectors`).
 fn retire_surface(state: &mut ShojiWM, node: DrmNode, crtc: crtc::Handle, reason: &str) {
+    blank_until_lock_shows(state, node, crtc, true);
     let Some(backend) = state.tty_backends.get_mut(&node) else {
         return;
     };

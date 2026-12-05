@@ -15,6 +15,7 @@ pub mod hdr_cursor;
 pub mod hdr_pipeline;
 pub mod icon;
 pub mod image_copy_capture_render;
+pub mod lock_blank;
 pub mod lock_scene;
 pub mod motion_blur;
 pub mod overlay;
@@ -536,7 +537,9 @@ pub fn run_tty_udev(
         // stderr and exits — bypassing both the tracing log and the panic hook
         // (it is an `Err` return, not a panic). Log it via tracing first so the
         // failure is captured in the session log before we tear down.
-        if let Err(err) = render_if_needed(&mut state, &event_loop.handle()) {
+        let rendered = render_if_needed(&mut state, &event_loop.handle());
+        tty::confirm_session_lock_when_shown(&mut state);
+        if let Err(err) = rendered {
             // Safety net. Effect failures are normally absorbed where they happen (a broken
             // shader becomes a pass-through, a failing pipeline hands back its input); anything
             // config-caused that still gets this far costs a frame, not the session. A GLSL

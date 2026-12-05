@@ -325,6 +325,12 @@ pub struct ShojiWM {
     pub active_idle_inhibit_labels: Vec<String>,
     pub session_lock_state: SessionLockManagerState,
     pub session_lock_active: bool,
+    /// Bumped by every lock; an output's frames are counted against the lock that was
+    /// current when they were drawn.
+    pub session_lock_generation: u64,
+    /// The locker waits for `locked` until no output shows anything from before the lock
+    /// (`backend::tty::confirm_session_lock_when_shown`).
+    pub pending_lock_confirmation: Option<smithay::wayland::session_lock::SessionLocker>,
     /// Outputs with `hdr: "auto"` that currently show fullscreen HDR content.
     pub auto_hdr_outputs: std::collections::BTreeSet<String>,
     /// What every output is cleared to under the scene.
@@ -2028,6 +2034,8 @@ impl ShojiWM {
             // Started locked (a login screen made of the lock screen): only
             // lock surfaces are drawn until a locker locks and unlocks.
             session_lock_active: runtime.start_locked(),
+            session_lock_generation: 0,
+            pending_lock_confirmation: None,
             auto_hdr_outputs: Default::default(),
             clear_color: DEFAULT_CLEAR_COLOR,
             session_locker: None,

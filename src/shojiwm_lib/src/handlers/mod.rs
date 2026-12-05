@@ -373,11 +373,19 @@ impl SessionLockHandler for ShojiWM {
         self.session_lock_surfaces
             .retain(|_, surface| surface.alive());
         self.session_locker = Some(confirmation.ext_session_lock().clone());
-        confirmation.lock();
+        self.session_lock_generation += 1;
+        if self.winit_backend.is_some() || self.tty_backends.is_empty() {
+            confirmation.lock();
+        } else {
+            // Confirmed once every output shows the lock or nothing; see
+            // `backend::tty::confirm_session_lock_when_shown`.
+            self.pending_lock_confirmation = Some(confirmation);
+        }
         self.schedule_redraw();
     }
 
     fn unlock(&mut self) {
+        self.pending_lock_confirmation = None;
         self.set_session_lock_active(false);
         self.session_locker = None;
         self.session_lock_surfaces.clear();
