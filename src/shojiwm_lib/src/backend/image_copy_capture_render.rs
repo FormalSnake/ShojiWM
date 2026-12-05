@@ -11,13 +11,13 @@ use std::ptr;
 use std::time::Duration;
 
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::{AsRenderElements, RenderElement};
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-use smithay::backend::renderer::{Bind, Color32F, ExportMem, ImportAll, ImportMem, Offscreen};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::{ExportMem, ImportAll, ImportMem};
 use smithay::desktop::{Space, Window};
+use super::screencopy_render::render_and_download;
 use smithay::output::{Output, WeakOutput};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_shm;
@@ -485,31 +485,6 @@ pub(crate) fn render_to_shm(
     Ok(())
 }
 
-fn render_and_download(
-    renderer: &mut GlesRenderer,
-    size: Size<i32, Physical>,
-    scale: Scale<f64>,
-    transform: Transform,
-    fourcc: Fourcc,
-    elements: &[impl RenderElement<GlesRenderer>],
-) -> Result<smithay::backend::renderer::gles::GlesMapping, Box<dyn std::error::Error>> {
-    let buffer_size = size.to_logical(1).to_buffer(1, Transform::Normal);
-    let mut texture: GlesTexture = renderer.create_buffer(fourcc, buffer_size)?;
-    {
-        let mut target = renderer.bind(&mut texture)?;
-        let mut damage_tracker = OutputDamageTracker::new(size, scale, transform);
-        let _ = damage_tracker.render_output(
-            renderer,
-            &mut target,
-            0,
-            elements,
-            Color32F::new(0.0, 0.0, 0.0, 1.0),
-        )?;
-    }
-    let target = renderer.bind(&mut texture)?;
-    let mapping = renderer.copy_framebuffer(&target, Rectangle::from_size(buffer_size), fourcc)?;
-    Ok(mapping)
-}
 
 /// Render queued `hyprland_toplevel_export` copies.
 ///

@@ -399,7 +399,10 @@ mod tests {
     }
 }
 
-fn render_and_download(
+/// Draws `elements` into this renderer's kept texture for the capture's size and format and
+/// starts reading it back: a texture made per captured frame and freed after stalled the
+/// compositor on NVIDIA, whose driver spins in glDeleteTextures until the GPU lets go of it.
+pub(crate) fn render_and_download(
     renderer: &mut GlesRenderer,
     size: Size<i32, Physical>,
     scale: Scale<f64>,
@@ -409,7 +412,7 @@ fn render_and_download(
 ) -> Result<smithay::backend::renderer::gles::GlesMapping, Box<dyn std::error::Error>> {
     timescope::scope!("screencopy render_and_download");
     let buffer_size = size.to_logical(1).to_buffer(1, Transform::Normal);
-    let mut texture: GlesTexture = renderer.create_buffer(fourcc, buffer_size)?;
+    let mut texture = capture_texture(renderer, fourcc, buffer_size)?;
     {
         let mut target = renderer.bind(&mut texture)?;
         let mut damage_tracker = OutputDamageTracker::new(size, scale, transform);
@@ -430,4 +433,48 @@ fn render_and_download(
         renderer.copy_framebuffer(&target, Rectangle::from_size(buffer_size), fourcc)?
     };
     Ok(mapping)
+}
+
+type CaptureTextureKey = (
+    smithay::backend::renderer::ContextId<GlesTexture>,
+    Fourcc,
+    (i32, i32),
+);
+
+thread_local! {
+    /// One texture per renderer and capture size and format, with when it was last used. The
+    /// read back is copied out of it before the next capture draws, in the same GL context.
+    static CAPTURE_TEXTURES: std::cell::RefCell<
+        std::collections::HashMap<CaptureTextureKey, (GlesTexture, std::time::Instant)>,
+    > = std::cell::RefCell::default();
+}
+
+/// Captures of a size or format nothing asked for in this long give their texture back.
+const CAPTURE_TEXTURE_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn capture_texture(
+    renderer: &mut GlesRenderer,
+    fourcc: Fourcc,
+    size: Size<i32, smithay::utils::Buffer>,
+) -> Result<GlesTexture, smithay::backend::renderer::gles::GlesError> {
+    let key = (
+        smithay::backend::renderer::Renderer::context_id(renderer),
+        fourcc,
+        (size.w, size.h),
+    );
+    let now = std::time::Instant::now();
+    let kept = CAPTURE_TEXTURES.with(|textures| {
+        let mut textures = textures.borrow_mut();
+        textures.retain(|k, (_, used)| *k == key || now.duration_since(*used) < CAPTURE_TEXTURE_IDLE);
+        textures.get_mut(&key).map(|(texture, used)| {
+            *used = now;
+            texture.clone()
+        })
+    });
+    if let Some(texture) = kept {
+        return Ok(texture);
+    }
+    let texture: GlesTexture = renderer.create_buffer(fourcc, size)?;
+    CAPTURE_TEXTURES.with(|textures| textures.borrow_mut().insert(key, (texture.clone(), now)));
+    Ok(texture)
 }

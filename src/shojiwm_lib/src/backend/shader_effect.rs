@@ -1094,6 +1094,63 @@ unsafe fn ensure_scratch_read_fbo(gl: &smithay::backend::renderer::gles::ffi::Gl
     })
 }
 
+/// Fills the part of `texture` outside `captured` with the pixels on `captured`'s edges, the way
+/// sampling a texture of `captured`'s size clamps to its edge.
+///
+/// # Safety
+/// The caller holds a current GL context, with the blur scratch FBO free to rebind; it leaves
+/// that FBO bound as the draw framebuffer and the read framebuffer for the caller to restore.
+unsafe fn extend_edges_past(
+    gl: &ffi::Gles2,
+    texture: u32,
+    size: Size<i32, Buffer>,
+    captured: Rectangle<i32, Buffer>,
+) {
+    let (x0, y0) = (captured.loc.x, captured.loc.y);
+    let (x1, y1) = (x0 + captured.size.w, y0 + captured.size.h);
+    unsafe {
+        gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, ensure_blur_scratch_fbo(gl));
+        gl.FramebufferTexture2D(
+            ffi::DRAW_FRAMEBUFFER,
+            ffi::COLOR_ATTACHMENT0,
+            ffi::TEXTURE_2D,
+            texture,
+            0,
+        );
+        gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, ensure_scratch_read_fbo(gl));
+        gl.FramebufferTexture2D(
+            ffi::READ_FRAMEBUFFER,
+            ffi::COLOR_ATTACHMENT0,
+            ffi::TEXTURE_2D,
+            texture,
+            0,
+        );
+        // Columns first over the captured rows, then whole rows, so the corners take the
+        // corner pixels. Source and destination never overlap, which a blit within one
+        // texture needs.
+        let strips = [
+            (x0 > 0).then_some(([x0, y0, x0 + 1, y1], [0, y0, x0, y1])),
+            (x1 < size.w).then_some(([x1 - 1, y0, x1, y1], [x1, y0, size.w, y1])),
+            (y0 > 0).then_some(([0, y0, size.w, y0 + 1], [0, 0, size.w, y0])),
+            (y1 < size.h).then_some(([0, y1 - 1, size.w, y1], [0, y1, size.w, size.h])),
+        ];
+        for (src, dst) in strips.into_iter().flatten() {
+            gl.BlitFramebuffer(
+                src[0],
+                src[1],
+                src[2],
+                src[3],
+                dst[0],
+                dst[1],
+                dst[2],
+                dst[3],
+                ffi::COLOR_BUFFER_BIT,
+                ffi::NEAREST,
+            );
+        }
+    }
+}
+
 fn ensure_backdrop_capture_textures(
     renderer: &mut GlesRenderer,
     inner: &mut BackdropFramebufferCache,
@@ -2317,12 +2374,24 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
             Some(clamped) => clamped,
             None => return Ok(()),
         };
-        let size =
-            Size::<i32, Buffer>::from((actual_capture_rect.size.w, actual_capture_rect.size.h));
+        let render_transform = frame.transformation();
+        // On an untransformed output the capture keeps the element's whole padded rect, the part
+        // past the output's edge filled with the edge pixels, so its size, and every blur
+        // target sized from it, holds while the element slides over the edge instead of being
+        // made again each frame.
+        let whole_rect = match render_transform {
+            Transform::Normal => capture_rect,
+            _ => actual_capture_rect,
+        };
+        let size = Size::<i32, Buffer>::from((whole_rect.size.w, whole_rect.size.h));
+        let captured_at = Point::<i32, Buffer>::from((
+            actual_capture_rect.loc.x - whole_rect.loc.x,
+            actual_capture_rect.loc.y - whole_rect.loc.y,
+        ));
         let sample_src = Rectangle::new(
             Point::from((
-                (dst.loc.x - actual_capture_rect.loc.x) as f64,
-                (dst.loc.y - actual_capture_rect.loc.y) as f64,
+                (dst.loc.x - whole_rect.loc.x) as f64,
+                (dst.loc.y - whole_rect.loc.y) as f64,
             )),
             (dst.size.w as f64, dst.size.h as f64).into(),
         );
@@ -2332,7 +2401,6 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
         // orientation. Map the capture region into framebuffer space for the
         // blit; on transformed outputs the raw pixels are staged in
         // `transformed_scratch` and rendered back upright below.
-        let render_transform = frame.transformation();
         let blit_rect = render_transform.transform_rect_in(actual_capture_rect, &output_rect.size);
         let blit_size = Size::<i32, Buffer>::from((blit_rect.size.w, blit_rect.size.h));
 
@@ -2417,7 +2485,8 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
                     target_tex_id,
                     0,
                 );
-                gl.Viewport(0, 0, blit_size.w, blit_size.h);
+                let target_size = blit_target_texture.size();
+                gl.Viewport(0, 0, target_size.w, target_size.h);
                 gl.ClearColor(0.0, 0.0, 0.0, 0.0);
                 gl.Clear(ffi::COLOR_BUFFER_BIT);
                 gl.BlitFramebuffer(
@@ -2425,13 +2494,17 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
                     blit_rect.loc.y,
                     blit_rect.loc.x + blit_rect.size.w,
                     blit_rect.loc.y + blit_rect.size.h,
-                    0,
-                    0,
-                    blit_rect.size.w,
-                    blit_rect.size.h,
+                    captured_at.x,
+                    captured_at.y,
+                    captured_at.x + blit_rect.size.w,
+                    captured_at.y + blit_rect.size.h,
                     ffi::COLOR_BUFFER_BIT,
                     ffi::LINEAR,
                 );
+                if target_size != blit_size {
+                    let captured = Rectangle::new(captured_at, blit_size);
+                    extend_edges_past(gl, target_tex_id, target_size, captured);
+                }
                 gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, prev_read_fbo as u32);
                 gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, current_fbo as u32);
                 gl.ClearColor(
@@ -7631,6 +7704,56 @@ mod frame_rect_tests {
         assert_eq!(pixel(22, 20).1, 0, "left of the clip (x < 25)");
         assert_eq!(pixel(50, 20).1, 255, "inside the clip");
         assert_eq!(pixel(10, 20), (0, 0), "outside the frame");
+    }
+
+    /// Past a capture clamped at the output's edge, a whole-rect capture holds the pixel the
+    /// clamped one's edge sampling would have given.
+    #[test]
+    fn a_capture_past_the_output_takes_its_edge_pixels() {
+        let Some(mut renderer) = try_renderer() else {
+            eprintln!("skipping: no render node");
+            return;
+        };
+        let (w, h) = (7, 6);
+        let captured = Rectangle::<i32, Buffer>::new((2, 1).into(), (3, 3).into());
+        let inside = |x: i32, y: i32| [(x * 40) as u8, (y * 60) as u8, 200, 255];
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                rgba.extend_from_slice(&match captured.contains((x, y)) {
+                    true => inside(x, y),
+                    false => [0, 0, 0, 0],
+                });
+            }
+        }
+        let texture = renderer
+            .import_memory(&rgba, Fourcc::Abgr8888, (w, h).into(), false)
+            .unwrap();
+        renderer
+            .with_context(|gl| unsafe {
+                let (mut draw, mut read) = (0i32, 0i32);
+                gl.GetIntegerv(ffi::DRAW_FRAMEBUFFER_BINDING, &mut draw as *mut _);
+                gl.GetIntegerv(ffi::READ_FRAMEBUFFER_BINDING, &mut read as *mut _);
+                extend_edges_past(gl, texture.tex_id(), (w, h).into(), captured);
+                gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, read as u32);
+                gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, draw as u32);
+            })
+            .unwrap();
+        let mapping = renderer
+            .copy_texture(&texture, Rectangle::from_size((w, h).into()), Fourcc::Abgr8888)
+            .unwrap();
+        let bytes = renderer.map_texture(&mapping).unwrap().to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                let at = ((y * w + x) * 4) as usize;
+                let clamped = (x.clamp(2, 4), y.clamp(1, 3));
+                assert_eq!(
+                    bytes[at..at + 4],
+                    inside(clamped.0, clamped.1),
+                    "pixel ({x}, {y})"
+                );
+            }
+        }
     }
 
     /// The blit that places an effect input on its canvas draws what a texture element rendered

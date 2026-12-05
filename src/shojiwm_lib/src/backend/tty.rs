@@ -728,6 +728,7 @@ fn sweep_idle_gpu_memory(state: &mut ShojiWM) {
         return;
     }
     let released = release_undrawn_caches(state, crate::backend::gpu_memory::IDLE_GRACE, None);
+    forget_idle_effect_captures(crate::backend::gpu_memory::IDLE_GRACE);
     for backend in state.tty_backends.values_mut() {
         crate::backend::motion_blur::forget_idle_copies(&mut backend.renderer);
         crate::backend::scene3d::delete_retired(&mut backend.renderer);
@@ -5722,15 +5723,74 @@ impl RenderElement<GlesRenderer> for ProfiledTtyRenderElement<'_> {
     }
 }
 
+/// Draws `scene` for the effect capture `source` of `key` (a layer's or window's effect on one
+/// output) into the texture its last capture used.
 fn capture_scene_texture_for_effect(
     renderer: &mut GlesRenderer,
     source: &'static str,
+    key: &str,
     capture_geo: smithay::utils::Rectangle<i32, Logical>,
     scale: smithay::utils::Scale<f64>,
     scene: &[TtyRenderElements],
 ) -> Option<GlesTexture> {
-    capture_scene_for_effect(renderer, source, capture_geo, scale, scene, None)
-        .map(|snapshot| snapshot.texture)
+    pooled_effect_capture(renderer, source, key, |renderer, existing| {
+        Ok::<_, ()>(capture_scene_for_effect(
+            renderer, source, capture_geo, scale, scene, existing,
+        ))
+    })
+    .ok()
+    .flatten()
+    .map(|snapshot| snapshot.texture)
+}
+
+type EffectCaptureKey = (
+    smithay::backend::renderer::ContextId<GlesTexture>,
+    &'static str,
+    String,
+);
+
+thread_local! {
+    /// The last capture of each effect input, by renderer, capture and key, with when it was
+    /// last drawn.
+    static EFFECT_CAPTURES: std::cell::RefCell<
+        HashMap<EffectCaptureKey, (crate::backend::snapshot::LiveWindowSnapshot, Instant)>,
+    > = std::cell::RefCell::default();
+}
+
+/// Runs `capture` with the snapshot the last capture under (`source`, `key`) left, which it
+/// draws into while the size holds: an effect recaptured every frame otherwise made a texture
+/// per frame and freed the last, and NVIDIA's driver spins in glDeleteTextures until the GPU
+/// has let go of it.
+fn pooled_effect_capture<E>(
+    renderer: &mut GlesRenderer,
+    source: &'static str,
+    key: &str,
+    capture: impl FnOnce(
+        &mut GlesRenderer,
+        Option<crate::backend::snapshot::LiveWindowSnapshot>,
+    ) -> Result<Option<crate::backend::snapshot::LiveWindowSnapshot>, E>,
+) -> Result<Option<crate::backend::snapshot::LiveWindowSnapshot>, E> {
+    let pool_key = (renderer.context_id(), source, key.to_owned());
+    let existing = EFFECT_CAPTURES
+        .with(|pool| pool.borrow_mut().remove(&pool_key))
+        .map(|(snapshot, _)| snapshot);
+    let Some(snapshot) = capture(renderer, existing)? else {
+        return Ok(None);
+    };
+    EFFECT_CAPTURES.with(|pool| {
+        pool.borrow_mut()
+            .insert(pool_key, (snapshot.clone(), Instant::now()))
+    });
+    Ok(Some(snapshot))
+}
+
+/// Frees the effect captures nothing drew for `grace`.
+fn forget_idle_effect_captures(grace: Duration) {
+    let now = Instant::now();
+    EFFECT_CAPTURES.with(|pool| {
+        pool.borrow_mut()
+            .retain(|_, (_, drawn)| now.duration_since(*drawn) < grace)
+    });
 }
 
 /// Draws `scene` over `capture_geo` into `existing`'s texture when it has the
@@ -10110,14 +10170,22 @@ fn window_effect_elements_in_frame(
         1.0,
         Transform::Normal,
     );
-    let Some(source) = capture_snapshot_from_output_elements(
+    let source_key = format!("{window_id}@{placement}@{}", output.name());
+    let Some(source) = pooled_effect_capture(
         renderer,
-        output_geo,
-        rect,
-        scale,
-        None,
-        &mut tracker,
-        window_elements,
+        "tty-window-source",
+        &source_key,
+        |renderer, existing| {
+            capture_snapshot_from_output_elements(
+                renderer,
+                output_geo,
+                rect,
+                scale,
+                existing,
+                &mut tracker,
+                window_elements,
+            )
+        },
     )
     .map_err(crate::backend::shader_effect::ShaderEffectError::Gles)?
     else {
@@ -10688,14 +10756,21 @@ fn compose_one_popup_elements(
                             1.0,
                             Transform::Normal,
                         );
-                    capture_snapshot_from_output_elements(
+                    pooled_effect_capture(
                         renderer,
-                        output_geo,
-                        rect,
-                        scale,
-                        None,
-                        &mut tracker,
-                        &popup_elements,
+                        "tty-popup-source",
+                        &stable_key,
+                        |renderer, existing| {
+                            capture_snapshot_from_output_elements(
+                                renderer,
+                                output_geo,
+                                rect,
+                                scale,
+                                existing,
+                                &mut tracker,
+                                &popup_elements,
+                            )
+                        },
                     )
                     .ok()
                     .flatten()
@@ -11851,6 +11926,7 @@ fn configured_background_effect_elements_for_layer(
         capture_scene_texture_for_effect(
             renderer,
             "tty-layer-top-backdrop",
+            &stable_key,
             actual_capture_geo,
             scale,
             &backdrop_scene,
@@ -11872,6 +11948,7 @@ fn configured_background_effect_elements_for_layer(
         capture_scene_texture_for_effect(
             renderer,
             "tty-layer-top-xray",
+            &stable_key,
             actual_capture_geo,
             scale,
             &xray_scene,
@@ -11912,6 +11989,7 @@ fn configured_background_effect_elements_for_layer(
         capture_scene_texture_for_effect(
             renderer,
             "tty-layer-top-source",
+            &stable_key,
             layer_source_geo,
             scale,
             &scene,
@@ -12343,25 +12421,32 @@ fn lower_layer_scene_elements(
                 capture_size,
                 backdrop_scene.len(),
             );
-            let snapshot = crate::backend::shader_effect::with_gpu_timing_renderer_span(
+            let snapshot = pooled_effect_capture(
                 renderer,
-                "backdrop-scene-capture",
-                capture_size,
-                |renderer| {
-                    crate::backend::snapshot::capture_snapshot(
+                "tty-layer-lower",
+                &stable_key,
+                |renderer, existing| {
+                    crate::backend::shader_effect::with_gpu_timing_renderer_span(
                         renderer,
-                        None,
-                        &mut backdrop_tracker,
-                        crate::ssd::LogicalRect::new(
-                            actual_capture_geo.loc.x,
-                            actual_capture_geo.loc.y,
-                            actual_capture_geo.size.w,
-                            actual_capture_geo.size.h,
-                        ),
-                        0,
-                        true,
-                        scale,
-                        &backdrop_scene,
+                        "backdrop-scene-capture",
+                        capture_size,
+                        |renderer| {
+                            crate::backend::snapshot::capture_snapshot(
+                                renderer,
+                                existing,
+                                &mut backdrop_tracker,
+                                crate::ssd::LogicalRect::new(
+                                    actual_capture_geo.loc.x,
+                                    actual_capture_geo.loc.y,
+                                    actual_capture_geo.size.w,
+                                    actual_capture_geo.size.h,
+                                ),
+                                0,
+                                true,
+                                scale,
+                                &backdrop_scene,
+                            )
+                        },
                     )
                 },
             )?
@@ -12403,6 +12488,7 @@ fn lower_layer_scene_elements(
                 capture_scene_texture_for_effect(
                     renderer,
                     "tty-layer-lower-source",
+                    &stable_key,
                     layer_source_geo,
                     scale,
                     &scene,
@@ -12795,7 +12881,7 @@ fn custom_background_framebuffer_effect_elements_for_layer(
     let layer_id = crate::ssd::layer_runtime_id(layer_surface);
     // `{id}@` first, so the live-layer sweep and layer_destroyed can drop it.
     let stable_key = format!("{}@layer-behind-framebuffer@{}", layer_id, output.name());
-    let state = states.entry(stable_key).or_default();
+    let state = states.entry(stable_key.clone()).or_default();
     if matches!(
         slot.effect.invalidate_policy(),
         crate::ssd::EffectInvalidationPolicy::Always
@@ -12836,6 +12922,7 @@ fn custom_background_framebuffer_effect_elements_for_layer(
             match capture_scene_texture_for_effect(
                 renderer,
                 "tty-layer-behind-source",
+                &stable_key,
                 layer_source_geo,
                 scale,
                 &scene,
@@ -13128,6 +13215,7 @@ fn configured_background_effect_elements_for_window(
                 capture_scene_texture_for_effect(
                     renderer,
                     "tty-protocol-window-backdrop",
+                    &pipeline_key,
                     actual_capture_geo,
                     scale,
                     &backdrop_scene,
@@ -13150,6 +13238,7 @@ fn configured_background_effect_elements_for_window(
                 capture_scene_texture_for_effect(
                     renderer,
                     "tty-protocol-window-xray",
+                    &pipeline_key,
                     actual_capture_geo,
                     scale,
                     &xray_scene,

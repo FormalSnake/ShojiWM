@@ -396,6 +396,8 @@ struct Instance {
     control: Arc<Control>,
     geometry: String,
     snapshot: Option<GlesTexture>,
+    /// The live backdrop's last capture, drawn into again while its size holds.
+    backdrop: Option<snapshot::LiveWindowSnapshot>,
     cache: EffectInstancePipelineCache,
     cached: Option<(Id, GlesTexture)>,
     revision: u64,
@@ -543,6 +545,7 @@ impl OutputOverlays {
                     control: control.clone(),
                     geometry: geometry(output),
                     snapshot: frozen,
+                    backdrop: None,
                     cache: EffectInstancePipelineCache::default(),
                     cached: None,
                     revision: 0,
@@ -579,14 +582,23 @@ fn capture<E: RenderElement<GlesRenderer>>(
     scale: Scale<f64>,
     elements: &[E],
 ) -> Result<GlesTexture, String> {
+    capture_into(renderer, None, size, scale, elements).map(|snapshot| snapshot.texture)
+}
+
+fn capture_into<E: RenderElement<GlesRenderer>>(
+    renderer: &mut GlesRenderer,
+    existing: Option<snapshot::LiveWindowSnapshot>,
+    size: (i32, i32),
+    scale: Scale<f64>,
+    elements: &[E],
+) -> Result<snapshot::LiveWindowSnapshot, String> {
     let rect = LogicalRect::new(0, 0, size.0, size.1);
     let physical = Rectangle::<i32, Logical>::from_size(size.into())
         .to_physical_precise_round(scale)
         .size;
     let mut tracker = OutputDamageTracker::new(physical, scale, Transform::Normal);
-    snapshot::capture_snapshot(renderer, None, &mut tracker, rect, 0, true, scale, elements)
+    snapshot::capture_snapshot(renderer, existing, &mut tracker, rect, 0, true, scale, elements)
         .map_err(|error| error.to_string())?
-        .map(|snapshot| snapshot.texture)
         .ok_or_else(|| "Output capture is empty".into())
 }
 
@@ -616,10 +628,15 @@ impl Instance {
             || self.revision != revision
             || invalidated(&effect.invalidate, self.source_signature != signature)
         {
-            let backdrop = if live {
-                Some(capture(renderer, size, scale, behind)?)
-            } else {
-                None
+            let backdrop = match live {
+                true => {
+                    let captured =
+                        capture_into(renderer, self.backdrop.take(), size, scale, behind)?;
+                    let texture = captured.texture.clone();
+                    self.backdrop = Some(captured);
+                    Some(texture)
+                }
+                false => None,
             };
             let physical = Rectangle::<i32, Logical>::from_size(size.into())
                 .to_physical_precise_round(scale)
