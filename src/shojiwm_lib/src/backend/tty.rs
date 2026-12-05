@@ -7332,10 +7332,28 @@ fn render_surface(
         );
         let dmabuf_feedback =
             output_dmabuf_feedback(&surface.dmabuf_feedback, client_planes).clone();
+        // Only to surfaces whose primary output this is: a window across outputs of two GPUs
+        // would otherwise be sent both outputs' feedback in turn. A window this GPU could not
+        // import has no primary output, as nothing of it was drawn; it goes by where it is, so
+        // it is still told to reallocate.
         for window in state.space.elements_for_output(&output) {
+            let centred_here = state
+                .space
+                .element_geometry(window)
+                .zip(state.space.output_geometry(&output))
+                .is_some_and(|(window_geometry, output_geometry)| {
+                    output_geometry.contains(
+                        window_geometry.loc
+                            + Point::from((window_geometry.size.w / 2, window_geometry.size.h / 2)),
+                    )
+                })
+                .then(|| output.clone());
             window.send_dmabuf_feedback(
                 &output,
-                |_, _| Some(output.clone()),
+                |surface, states| {
+                    smithay::desktop::utils::surface_primary_scanout_output(surface, states)
+                        .or_else(|| centred_here.clone())
+                },
                 |_, _| &dmabuf_feedback,
             );
         }
@@ -7345,7 +7363,7 @@ fn render_surface(
         {
             layer.send_dmabuf_feedback(
                 &output,
-                |_, _| Some(output.clone()),
+                smithay::desktop::utils::surface_primary_scanout_output,
                 |_, _| &dmabuf_feedback,
             );
         }
@@ -7353,7 +7371,7 @@ fn render_surface(
             send_dmabuf_feedback_surface_tree(
                 lock_surface.wl_surface(),
                 &output,
-                |_, _| Some(output.clone()),
+                smithay::desktop::utils::surface_primary_scanout_output,
                 |_, _| &dmabuf_feedback,
             );
         }
