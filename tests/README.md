@@ -36,3 +36,12 @@ reuse, separate output slots, geometry/removal/lock cleanup and below-layers
 placement at scale 1.5. It does not cover a full SDK-to-renderer round trip.
 Offscreen tests cannot establish TTY/Winit presentation, hardware-driver timing,
 monitor rotation/hotplug or the appearance of user shaders.
+
+The cross-GPU import probe opens the Intel and NVIDIA render nodes of a hybrid
+laptop (never a card node) and draws offscreen: an Intel LINEAR buffer drawn by
+NVIDIA through the client surface shader's external-texture variant, each GPU
+drawing its own tiled buffer, and neither importing the other's tiled layout:
+
+```sh
+cargo test -p shojiwm_lib cross_gpu_import -- --ignored --nocapture
+```
