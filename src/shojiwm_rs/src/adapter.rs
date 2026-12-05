@@ -49,6 +49,7 @@ pub struct ConfigBuilder {
     setup: Rc<dyn Fn()>,
     asset_root: Option<PathBuf>,
     start_locked: bool,
+    render_device: Option<String>,
 }
 
 impl ConfigBuilder {
@@ -58,6 +59,7 @@ impl ConfigBuilder {
             setup: Rc::new(setup),
             asset_root: None,
             start_locked: false,
+            render_device: None,
         }
     }
 
@@ -78,6 +80,15 @@ impl ConfigBuilder {
     /// With automatic login, the lock screen becomes the login screen.
     pub fn start_locked(mut self, locked: bool) -> Self {
         self.start_locked = locked;
+        self
+    }
+
+    /// The GPU clients render on by default when the compositor drives several:
+    /// a device path, `integrated` or `discrete`. Read once, before the GPUs are
+    /// opened; `SHOJI_RENDER_DEVICE` wins over it. See
+    /// [`RuntimeLauncher::render_device`].
+    pub fn render_device(mut self, device: impl Into<String>) -> Self {
+        self.render_device = Some(device.into());
         self
     }
 
@@ -102,6 +113,10 @@ impl RuntimeLauncher for ConfigBuilder {
 
     fn start_locked(&self) -> bool {
         self.start_locked
+    }
+
+    fn render_device(&self) -> Option<String> {
+        self.render_device.clone()
     }
 }
 
