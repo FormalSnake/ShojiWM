@@ -4442,6 +4442,7 @@ mod tests {
     fn make_window(is_focused: bool) -> WaylandWindowSnapshot {
         WaylandWindowSnapshot {
             pid: None,
+            buffer_gpu: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,

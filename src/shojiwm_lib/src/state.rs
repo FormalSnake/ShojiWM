@@ -368,6 +368,11 @@ pub struct ShojiWM {
     pub tty_device_paths: HashMap<DrmNode, std::path::PathBuf>,
     /// The GPU clients render with (the one the linux-dmabuf global advertises). Never closed.
     pub tty_render_node: Option<DrmNode>,
+    /// The linux-dmabuf global games see when the discrete GPU is not `tty_render_node`; see
+    /// `crate::client_gpu`.
+    pub game_dmabuf_global: Option<(DrmNode, DmabufGlobal)>,
+    /// Read by the globals' filters, which cannot reach the state.
+    pub game_dmabuf_global_up: Arc<std::sync::atomic::AtomicBool>,
     pub window_decorations: HashMap<Window, WindowDecorationState>,
     pub window_decoration_negotiations: crate::window_decoration::WindowDecorationNegotiationMap,
     pub window_primary_output_names: HashMap<Window, String>,
@@ -2053,6 +2058,8 @@ impl ShojiWM {
             tty_session: None,
             tty_device_paths: HashMap::new(),
             tty_render_node: None,
+            game_dmabuf_global: None,
+            game_dmabuf_global_up: Arc::default(),
             window_decorations: HashMap::new(),
             window_decoration_negotiations: HashMap::new(),
             window_primary_output_names: HashMap::new(),
@@ -2543,6 +2550,14 @@ impl ShojiWM {
     fn insert_embedded_satellite_client(&mut self, stream: UnixStream, float_hints: FloatHints) {
         self.update_xwayland_refresh_override_from_pointer_or_first("xwayland-bridge-connect");
         let identity = WaylandClientIdentity::embedded_satellite(&stream);
+        // X11 games cannot be told apart behind the one connection, so Xwayland renders on the
+        // discrete GPU, and an X11 game's buffers can go on its output's planes.
+        let gpu = crate::client_gpu::ClientGpuInfo::new(
+            identity.pid,
+            identity.command.clone(),
+            crate::client_gpu::ClientGpu::Game,
+            "the embedded xwayland-satellite".into(),
+        );
         if let Err(error) = self.display_handle.insert_client(
             stream,
             Arc::new(ClientState {
@@ -2550,6 +2565,7 @@ impl ShojiWM {
                 xwayland_refresh_override: true,
                 identity,
                 float_hints: Some(float_hints),
+                gpu: Arc::new(gpu),
             }),
         ) {
             warn!(
@@ -2775,10 +2791,25 @@ impl ShojiWM {
                         "xwayland-bridge-connect",
                     );
                 }
+                let gpu = if client_is_xwayland_bridge {
+                    crate::client_gpu::ClientGpuInfo::new(
+                        client_identity.pid,
+                        client_identity.command.clone(),
+                        crate::client_gpu::ClientGpu::Game,
+                        "xwayland-satellite".into(),
+                    )
+                } else {
+                    crate::client_gpu::ClientGpuInfo::classify(
+                        client_identity.pid,
+                        client_identity.command.clone(),
+                    )
+                };
                 info!(
                     client_is_xwayland_bridge,
                     client_pid = ?client_identity.pid,
                     client_command = client_identity.command.as_deref().unwrap_or("<unknown>"),
+                    client_gpu = gpu.class.as_str(),
+                    client_gpu_reason = %gpu.reason,
                     "accepted new wayland client connection"
                 );
                 // Inside the callback, you should insert the client into the display.
@@ -2791,6 +2822,7 @@ impl ShojiWM {
                         xwayland_refresh_override: client_is_xwayland_bridge,
                         identity: client_identity,
                         float_hints: None,
+                        gpu: Arc::new(gpu),
                     }),
                 ) {
                     warn!(
@@ -3454,6 +3486,7 @@ impl ShojiWM {
     pub fn warmup_decoration_runtime(&mut self) {
         let snapshot = WaylandWindowSnapshot {
             pid: None,
+            buffer_gpu: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,
@@ -6166,6 +6199,13 @@ pub struct ClientState {
     identity: WaylandClientIdentity,
     /// The embedded satellite's hints for the X11 windows it carries.
     float_hints: Option<FloatHints>,
+    gpu: Arc<crate::client_gpu::ClientGpuInfo>,
+}
+
+impl ClientState {
+    pub(crate) fn gpu(&self) -> &crate::client_gpu::ClientGpuInfo {
+        &self.gpu
+    }
 }
 
 /// Whether the embedded satellite says the X11 window behind `toplevel`
@@ -6197,6 +6237,7 @@ pub(crate) fn client_pid(client: &smithay::reexports::wayland_server::Client) ->
 
 impl ClientData for ClientState {
     fn initialized(&self, client_id: ClientId) {
+        crate::client_gpu::client_connected(client_id.clone(), self.gpu.clone());
         debug!(
             client_id = ?client_id,
             client_pid = ?self.identity.pid,
@@ -6207,6 +6248,7 @@ impl ClientData for ClientState {
     }
 
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
+        crate::client_gpu::client_disconnected(&client_id);
         let connected_for_ms = self.identity.connected_at.elapsed().as_millis();
         let (socket_peer_state, pending_socket_error) =
             self.identity.socket_disconnect_diagnostic();

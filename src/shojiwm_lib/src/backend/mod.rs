@@ -598,19 +598,22 @@ impl GpuKind {
         }
     }
 
-    fn of_card(card_path: &Path) -> Self {
+    pub(crate) fn of_card(card_path: &Path) -> Self {
         let Some(card) = card_path.file_name() else {
             return Self::Unknown;
         };
         let device = Path::new("/sys/class/drm").join(card).join("device");
-        let driver = fs::read_link(device.join("driver"))
-            .ok()
-            .and_then(|driver| driver.file_name()?.to_str().map(str::to_owned));
         let boot_vga = fs::read_to_string(device.join("boot_vga"))
             .ok()
             .map(|value| value.trim() == "1");
-        Self::from_facts(driver.as_deref(), boot_vga)
+        Self::from_facts(card_driver(card_path).as_deref(), boot_vga)
     }
+}
+
+pub(crate) fn card_driver(card_path: &Path) -> Option<String> {
+    let card = card_path.file_name()?;
+    let driver = fs::read_link(Path::new("/sys/class/drm").join(card).join("device/driver")).ok()?;
+    driver.file_name()?.to_str().map(str::to_owned)
 }
 
 /// `SHOJI_RENDER_DEVICE` / [`crate::runtime_api::RuntimeLauncher::render_device`].

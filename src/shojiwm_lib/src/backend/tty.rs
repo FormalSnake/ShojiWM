@@ -2413,6 +2413,7 @@ pub struct BackendData {
     /// target, or `SHOJI_CROSS_GPU_COMPOSITING=1`), the GPU clients render with draws them and
     /// this one copies the frame to the screen (`CrossGpuTarget`).
     pub composites: bool,
+    pub(crate) kind: crate::backend::GpuKind,
     surfaces: HashMap<crtc::Handle, SurfaceData>,
     /// The device's vblank event source. It holds a clone of the device fd, so closing the
     /// device has to remove it.
@@ -2556,7 +2557,15 @@ pub fn device_added(
         }
     }
     state.shm_state.update_formats(renderer.shm_formats());
-    if state.dmabuf_global.is_none() {
+    let kind = crate::backend::GpuKind::of_card(path);
+    let game_global = state.dmabuf_global.is_some()
+        && state.game_dmabuf_global.is_none()
+        && kind == crate::backend::GpuKind::Discrete
+        && state
+            .tty_render_node
+            .and_then(|render_node| state.tty_backends.get(&render_node))
+            .is_some_and(|render_backend| render_backend.kind != kind);
+    if state.dmabuf_global.is_none() || game_global {
         let all_formats = renderer.dmabuf_formats();
         // PipeWire/OBS consume DMA-BUF much faster from uncompressed buffers.
         // When the Intel render-compressed modifier is selected by the
@@ -2593,15 +2602,44 @@ pub fn device_added(
         let default_feedback = DmabufFeedbackBuilder::new(node.dev_id(), formats)
             .build()
             .unwrap();
+        let serves = if game_global {
+            crate::client_gpu::ClientGpu::Game
+        } else {
+            crate::client_gpu::ClientGpu::Default
+        };
+        let game_global_up = state.game_dmabuf_global_up.clone();
         let global = state
             .dmabuf_state
-            .create_global_with_default_feedback::<ShojiWM>(
+            .create_global_with_filter_and_default_feedback::<ShojiWM, _>(
                 &state.display_handle,
                 &default_feedback,
+                move |client| {
+                    let Some(client) = client.get_data::<crate::state::ClientState>() else {
+                        return serves == crate::client_gpu::ClientGpu::Default;
+                    };
+                    let gpu = client.gpu();
+                    let visible = crate::client_gpu::global_visible(
+                        serves,
+                        gpu.class,
+                        game_global_up.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                    if visible {
+                        gpu.global.record(serves);
+                    }
+                    visible
+                },
             );
-        state.dmabuf_global = Some(global);
-        state.tty_render_node = Some(node);
-        info!(?node, "initialized linux-dmabuf global");
+        if game_global {
+            state.game_dmabuf_global = Some((node, global));
+            state
+                .game_dmabuf_global_up
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            info!(?node, "initialized the games' linux-dmabuf global");
+        } else {
+            state.dmabuf_global = Some(global);
+            state.tty_render_node = Some(node);
+            info!(?node, "initialized linux-dmabuf global");
+        }
     }
     // Explicit sync (`linux-drm-syncobj-v1`), on the same (primary) node as the dmabuf global.
     // The commit hook in `handlers/compositor.rs` blocks a commit on its acquire point, which
@@ -2702,12 +2740,32 @@ pub fn device_added(
         gbm,
         supports_fp16,
         composites,
+        kind,
         surfaces: HashMap::new(),
         surface_reset_attempts: HashMap::new(),
         drm_events,
     };
     state.tty_backends.insert(node, backend);
     info!(?node, "drm backend stored in state");
+    let role = if state.tty_render_node == Some(node) {
+        "client-default"
+    } else if state
+        .game_dmabuf_global
+        .as_ref()
+        .is_some_and(|(game_node, _)| *game_node == node)
+    {
+        "games"
+    } else {
+        "outputs only"
+    };
+    let driver = crate::backend::card_driver(path).unwrap_or_else(|| "unknown".into());
+    info!(?node, %driver, ?kind, role, composites, "gpu");
+    crate::client_gpu::publish_gpu(crate::client_gpu::GpuEntry {
+        node: format!("{node}"),
+        driver,
+        role: role.into(),
+        composites,
+    });
 
     let backend = state.tty_backends.get_mut(&node).unwrap();
     let scan_result = backend
@@ -13360,7 +13418,7 @@ fn surface_dmabuf_feedback(
     main: (DrmNode, &FormatSet),
     output_formats: &FormatSet,
     scanout_node: DrmNode,
-) -> Result<SurfaceDmabufFeedback, Box<dyn std::error::Error>> {
+) -> Result<(SurfaceDmabufFeedback, String), Box<dyn std::error::Error>> {
     let (primary_formats, primary_or_overlay_formats) = drm_output.with_compositor(|compositor| {
         let drm_surface = compositor.surface();
         let primary_formats = drm_surface.plane_info().formats.clone();
@@ -13385,14 +13443,10 @@ fn surface_dmabuf_feedback(
         primary_plane_formats: &primary_formats,
         primary_or_overlay_plane_formats: &primary_or_overlay_formats,
     });
-    info!(
-        ?scanout_node,
-        main_node = ?main.0,
-        render_tranches = %render.summary(),
-        scanout_tranches = %scanout.summary(),
-        "built tty output dmabuf feedback (tranches as device:kind:formats)"
-    );
-    Ok(feedback::build_surface_feedback(&render, &scanout)?)
+    Ok((
+        feedback::build_surface_feedback(&render, &scanout)?,
+        format!("render [{}] scanout [{}]", render.summary(), scanout.summary()),
+    ))
 }
 
 /// A connector whose `connector_connected` failed and still owes us an output.
@@ -13764,9 +13818,18 @@ fn connector_connected(
                     Some((render_node, _, render_formats)) => {
                         DmabufFeedbackBuilder::new(render_node.dev_id(), render_formats.clone())
                             .build()
-                            .map(|render| SurfaceDmabufFeedback {
-                                scanout: render.clone(),
-                                render,
+                            .map(|render| {
+                                (
+                                    SurfaceDmabufFeedback {
+                                        scanout: render.clone(),
+                                        render,
+                                    },
+                                    format!(
+                                        "{}:main:{}",
+                                        render_node.dev_id(),
+                                        render_formats.iter().count()
+                                    ),
+                                )
                             })
                             .map_err(Into::into)
                     }
@@ -13782,7 +13845,7 @@ fn connector_connected(
         }
     };
 
-    let (drm_output, dmabuf_feedback) = match initialized {
+    let (drm_output, (dmabuf_feedback, tranches)) = match initialized {
         Ok(pair) => pair,
         Err(err) => {
             unwind_half_connected_output(state, node, &output, &output.name());
@@ -13800,6 +13863,22 @@ fn connector_connected(
         supports_async_flip,
         "tty surface async page-flip (tearing) capability"
     );
+    let compositing_node = cross_gpu_render
+        .as_ref()
+        .map_or(node, |(render_node, _, _)| *render_node);
+    info!(
+        output = %output.name(),
+        ?compositing_node,
+        scanout_node = ?node,
+        %tranches,
+        "output gpus (feedback tranches as device:kind:formats, the main one last)"
+    );
+    crate::client_gpu::publish_output(crate::client_gpu::OutputGpuEntry {
+        output: output.name(),
+        compositing_node: format!("{compositing_node}"),
+        scanout_node: format!("{node}"),
+        feedback_tranches: tranches,
+    });
     let cross_gpu = cross_gpu_render.map(|(render_node, gbm, _)| {
         info!(
             ?node,
@@ -13836,6 +13915,7 @@ fn connector_connected(
 /// configuration stays, see below.
 pub(crate) fn forget_output(state: &mut ShojiWM, output: &Output) {
     let output_name = output.name();
+    crate::client_gpu::forget_output(&output_name);
     state.forget_output_gamma(output);
     state.output_color.remove(&output_name);
     state.space.unmap_output(output);
@@ -14085,6 +14165,21 @@ pub fn device_removed(state: &mut ShojiWM, node: DrmNode) {
     state
         .pending_connector_retries
         .retain(|pending| pending.node != node);
+    if state
+        .game_dmabuf_global
+        .as_ref()
+        .is_some_and(|(game_node, _)| *game_node == node)
+    {
+        state
+            .game_dmabuf_global_up
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (_, global) = state.game_dmabuf_global.take().unwrap();
+        state
+            .dmabuf_state
+            .destroy_global::<ShojiWM>(&state.display_handle, global);
+        info!(?node, "removed the games' linux-dmabuf global");
+    }
+    crate::client_gpu::forget_gpu(&format!("{node}"));
     if let Some(backend) = state.tty_backends.remove(&node) {
         state.loop_handle.remove(backend.drm_events);
         crate::backend::shader_effect::forget_renderer_gl_names(&backend.renderer);

@@ -26,6 +26,7 @@ mod log_path_tests;
 pub mod activation_environment;
 pub mod backend;
 pub mod backlight;
+pub mod client_gpu;
 pub mod color;
 pub mod config;
 pub mod config_error;
