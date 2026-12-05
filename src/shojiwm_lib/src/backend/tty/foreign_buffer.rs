@@ -228,6 +228,16 @@ fn draw_replacing(
     frame.finish()
 }
 
+/// The bytes a copy of a client buffer `size` takes, or `None` for a size no
+/// GPU here holds as one texture: the client names the size.
+fn copy_bytes(size: Size<i32, BufferCoord>) -> Option<usize> {
+    const MAX_SIDE: i32 = 16384;
+    if size.w <= 0 || size.h <= 0 || size.w > MAX_SIDE || size.h > MAX_SIDE {
+        return None;
+    }
+    (size.w as usize).checked_mul(size.h as usize)?.checked_mul(4)
+}
+
 impl GpuCopy {
     fn new(
         target: &mut GlesRenderer,
@@ -236,8 +246,9 @@ impl GpuCopy {
         size: Size<i32, BufferCoord>,
         format: Fourcc,
     ) -> Result<Self, GlesError> {
+        let bytes = copy_bytes(size).ok_or(GlesError::UnexpectedSize)?;
         let texture = target.import_memory(
-            &vec![0; (size.w * size.h * 4) as usize],
+            &vec![0; bytes],
             format,
             size,
             false,
@@ -668,5 +679,18 @@ mod tests {
             exporter_owner("i915", &[(1, Some("xe")), (2, Some("nvidia"))]),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod copy_size_tests {
+    use super::copy_bytes;
+
+    #[test]
+    fn a_copy_refuses_a_size_no_texture_holds() {
+        assert_eq!(copy_bytes((2560, 1440).into()), Some(2560 * 1440 * 4));
+        assert_eq!(copy_bytes((0, 10).into()), None);
+        assert_eq!(copy_bytes((i32::MAX, i32::MAX).into()), None);
+        assert_eq!(copy_bytes((16385, 1).into()), None);
     }
 }
