@@ -317,6 +317,7 @@ COMPOSITOR.window.composition = (window) => <Label text={{window.title}} />;
         let window = shojiwm_lib::ssd::WaylandWindowSnapshot {
             pid: None,
             buffer_gpu: None,
+            client_gpu: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,
@@ -483,6 +484,7 @@ COMPOSITOR.window.composition = (window) => (
         let mut window = shojiwm_lib::ssd::WaylandWindowSnapshot {
             pid: None,
             buffer_gpu: None,
+            client_gpu: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,
@@ -569,6 +571,7 @@ COMPOSITOR.window.composition = (window) => (
         let window = shojiwm_lib::ssd::WaylandWindowSnapshot {
             pid: Some(4242),
             buffer_gpu: None,
+            client_gpu: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,
@@ -1074,6 +1077,7 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
         let window = shojiwm_lib::ssd::WaylandWindowSnapshot {
             pid: None,
             buffer_gpu: None,
+            client_gpu: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,

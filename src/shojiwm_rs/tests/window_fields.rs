@@ -12,6 +12,7 @@ fn snapshot(foreign_toplevel_id: Option<&str>) -> WaylandWindowSnapshot {
     WaylandWindowSnapshot {
         pid: None,
         buffer_gpu: None,
+        client_gpu: None,
         output_name: None,
         plasma: None,
         minimized_geometry: None,

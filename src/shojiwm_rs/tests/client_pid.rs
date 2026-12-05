@@ -28,7 +28,18 @@ fn windows_and_layers_carry_the_client_pid() {
 
     session.map_toplevel();
     let window = session.state.space.elements().next().cloned().unwrap();
-    assert_eq!(session.state.snapshot_window(&window).pid, pid);
+    let snapshot = session.state.snapshot_window(&window);
+    assert_eq!(snapshot.pid, pid);
+    // The record the GPU report lists is the one the window names.
+    let client = snapshot.client_gpu.expect("the window names its client");
+    let report = shojiwm_lib::client_gpu::report();
+    assert!(
+        report
+            .clients
+            .iter()
+            .any(|entry| entry.pid == pid && entry.reason == client.reason),
+        "{report:?}"
+    );
 
     session.map_layer("bar");
     let layers = session.state.snapshot_layers();

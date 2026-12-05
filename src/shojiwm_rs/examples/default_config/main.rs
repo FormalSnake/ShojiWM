@@ -1395,6 +1395,7 @@ mod tests {
         WaylandWindowSnapshot {
             pid: None,
             buffer_gpu: None,
+            client_gpu: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,

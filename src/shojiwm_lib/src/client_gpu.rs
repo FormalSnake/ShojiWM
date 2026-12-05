@@ -213,6 +213,25 @@ pub fn surface_buffer_gpu(surface: &WlSurface) -> Option<&'static str> {
     .flatten()
 }
 
+/// A window's client as [`ClientGpuInfo`] has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowClientGpu {
+    pub class: ClientGpu,
+    pub reason: String,
+}
+
+/// What the compositor made of the client behind `surface`.
+pub fn window_client_gpu(surface: &WlSurface) -> Option<WindowClientGpu> {
+    use smithay::reexports::wayland_server::Resource;
+    let client = surface.client()?;
+    let gpu = client.get_data::<crate::state::ClientState>()?.gpu();
+    Some(WindowClientGpu {
+        class: gpu.class,
+        reason: gpu.reason.clone(),
+    })
+}
+
 /// A modifier's vendor byte. LINEAR and the implicit modifier name none.
 fn gpu_of_modifier(modifier: u64) -> Option<&'static str> {
     match modifier >> 56 {

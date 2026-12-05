@@ -2575,20 +2575,22 @@ impl ShojiWM {
             crate::client_gpu::ClientGpu::Game,
             "the embedded xwayland-satellite".into(),
         );
-        if let Err(error) = self.display_handle.insert_client(
+        let gpu = Arc::new(gpu);
+        match self.display_handle.insert_client(
             stream,
             Arc::new(ClientState {
                 compositor_state: CompositorClientState::default(),
                 xwayland_refresh_override: true,
                 identity,
                 float_hints: Some(float_hints),
-                gpu: Arc::new(gpu),
+                gpu: gpu.clone(),
             }),
         ) {
-            warn!(
+            Ok(client) => crate::client_gpu::client_connected(client.id(), gpu),
+            Err(error) => warn!(
                 ?error,
                 "failed to insert embedded xwayland-satellite client"
-            );
+            ),
         }
     }
 
@@ -2832,21 +2834,25 @@ impl ShojiWM {
                 // Inside the callback, you should insert the client into the display.
                 //
                 // You may also associate some data with the client when inserting the client.
-                if let Err(error) = state.display_handle.insert_client(
+                let gpu = Arc::new(gpu);
+                match state.display_handle.insert_client(
                     client_stream,
                     Arc::new(ClientState {
                         compositor_state: CompositorClientState::default(),
                         xwayland_refresh_override: client_is_xwayland_bridge,
                         identity: client_identity,
                         float_hints: None,
-                        gpu: Arc::new(gpu),
+                        gpu: gpu.clone(),
                     }),
                 ) {
-                    warn!(
-                        ?error,
-                        client_is_xwayland_bridge, "failed to insert wayland client"
-                    );
-                    return;
+                    Ok(client) => crate::client_gpu::client_connected(client.id(), gpu),
+                    Err(error) => {
+                        warn!(
+                            ?error,
+                            client_is_xwayland_bridge, "failed to insert wayland client"
+                        );
+                        return;
+                    }
                 }
                 state.request_tty_maintenance("wayland-listener");
             })
@@ -3514,6 +3520,7 @@ impl ShojiWM {
         let snapshot = WaylandWindowSnapshot {
             pid: None,
             buffer_gpu: None,
+            client_gpu: None,
             output_name: None,
             plasma: None,
             minimized_geometry: None,
@@ -6254,17 +6261,23 @@ pub(crate) fn satellite_suggests_float(
 /// The pid of the process behind a Wayland client, from its socket
 /// credentials. `None` for an Xwayland bridge such as xwayland-satellite: the
 /// windows it carries belong to the X11 clients behind it.
-pub(crate) fn client_pid(client: &smithay::reexports::wayland_server::Client) -> Option<i32> {
+pub(crate) fn client_pid(
+    display: &DisplayHandle,
+    client: &smithay::reexports::wayland_server::Client,
+) -> Option<i32> {
     let data = client.get_data::<ClientState>()?;
     if data.xwayland_refresh_override {
         return None;
     }
-    data.identity.pid
+    client
+        .get_credentials(display)
+        .ok()
+        .map(|credentials| credentials.pid)
+        .filter(|pid| *pid > 0)
 }
 
 impl ClientData for ClientState {
     fn initialized(&self, client_id: ClientId) {
-        crate::client_gpu::client_connected(client_id.clone(), self.gpu.clone());
         debug!(
             client_id = ?client_id,
             client_pid = ?self.identity.pid,

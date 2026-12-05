@@ -87,6 +87,11 @@ pub struct WaylandWindowSnapshot {
     /// `unknown`); `None` for shared memory or no buffer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buffer_gpu: Option<&'static str>,
+    /// What the compositor made of the window's client when it connected.
+    /// `None` for a client it keeps no record of, as Xwayland under the
+    /// in-process X11 window manager.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_gpu: Option<crate::client_gpu::WindowClientGpu>,
 }
 
 /// `_NET_WM_STATE` and `WM_NORMAL_HINTS` of an X11 window, as far as they say
@@ -1103,8 +1108,9 @@ impl ShojiWM {
             pid: toplevel
                 .wl_surface()
                 .client()
-                .and_then(|client| crate::state::client_pid(&client)),
+                .and_then(|client| crate::state::client_pid(&self.display_handle, &client)),
             buffer_gpu: crate::client_gpu::surface_buffer_gpu(toplevel.wl_surface()),
+            client_gpu: crate::client_gpu::window_client_gpu(toplevel.wl_surface()),
         }
     }
 
@@ -1113,6 +1119,7 @@ impl ShojiWM {
             return WaylandWindowSnapshot {
                 pid: None,
                 buffer_gpu: None,
+                client_gpu: None,
                 output_name: None,
                 id: "unknown".into(),
                 title: String::new(),
@@ -1260,6 +1267,8 @@ impl ShojiWM {
             pid: x11.pid().and_then(|pid| i32::try_from(pid).ok()),
             buffer_gpu: smithay::wayland::seat::WaylandFocus::wl_surface(window)
                 .and_then(|surface| crate::client_gpu::surface_buffer_gpu(&surface)),
+            client_gpu: smithay::wayland::seat::WaylandFocus::wl_surface(window)
+                .and_then(|surface| crate::client_gpu::window_client_gpu(&surface)),
         }
     }
 
@@ -1335,7 +1344,7 @@ impl ShojiWM {
             pid: layer
                 .wl_surface()
                 .client()
-                .and_then(|client| crate::state::client_pid(&client)),
+                .and_then(|client| crate::state::client_pid(&self.display_handle, &client)),
         }
     }
 
@@ -1691,6 +1700,7 @@ mod tests {
         let mut snapshot = WaylandWindowSnapshot {
             pid: None,
             buffer_gpu: None,
+            client_gpu: None,
             id: "0x1".into(),
             title: String::new(),
             app_id: None,

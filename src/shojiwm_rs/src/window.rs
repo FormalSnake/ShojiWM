@@ -257,6 +257,15 @@ impl Window {
         self.entry().and_then(|entry| entry.snapshot.borrow().pid)
     }
 
+    /// Whether the window's client was taken for a game when it connected,
+    /// and why. Every X11 window through xwayland-satellite shares its one
+    /// client. `None` for a client the compositor keeps no record of, or
+    /// once the window is gone.
+    pub fn client_gpu(&self) -> Option<shojiwm_lib::client_gpu::WindowClientGpu> {
+        self.entry()
+            .and_then(|entry| entry.snapshot.borrow().client_gpu.clone())
+    }
+
     /// The GPU that allocated the buffer the window shows (`intel`, `nvidia`, `amd`,
     /// `unknown`); `None` for shared memory, no buffer, or once the window is gone.
     pub fn buffer_gpu(&self) -> Option<&'static str> {
@@ -422,6 +431,7 @@ fn empty_snapshot() -> WaylandWindowSnapshot {
     WaylandWindowSnapshot {
         pid: None,
         buffer_gpu: None,
+        client_gpu: None,
         output_name: None,
         plasma: None,
         minimized_geometry: None,
