@@ -489,7 +489,7 @@ where
     R::TextureId: Clone + 'static,
 {
     let map = layer_map_for_output(output);
-    map.layer_geometry(layer_surface)
+    crate::layer_drift::layer_geometry(&map, output, layer_surface)
         .map(|geo| (geo.loc - layer_surface.geometry().loc, layer_surface))
         .into_iter()
         .flat_map(|(loc, surface)| {
@@ -539,7 +539,7 @@ where
     R::TextureId: Clone + 'static,
 {
     let map = layer_map_for_output(output);
-    map.layer_geometry(layer_surface)
+    crate::layer_drift::layer_geometry(&map, output, layer_surface)
         .map(|geo| (geo.loc - layer_surface.geometry().loc, layer_surface))
         .into_iter()
         .flat_map(|(loc, surface)| {
@@ -571,7 +571,7 @@ where
     R::TextureId: Clone + 'static,
 {
     let map = layer_map_for_output(output);
-    let Some(geo) = map.layer_geometry(layer_surface) else {
+    let Some(geo) = crate::layer_drift::layer_geometry(&map, output, layer_surface) else {
         return Vec::new();
     };
     let loc = geo.loc - layer_surface.geometry().loc;

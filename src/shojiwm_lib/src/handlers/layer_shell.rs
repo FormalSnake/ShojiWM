@@ -244,7 +244,7 @@ pub fn handle_commit(state: &mut ShojiWM, surface: &WlSurface, damage: LayerComm
             layer.layer_surface().send_configure();
         }
 
-        let layer_geo = map.layer_geometry(layer);
+        let layer_geo = crate::layer_drift::layer_geometry(&map, &output, layer);
         let output_loc = state
             .space
             .output_geometry(&output)

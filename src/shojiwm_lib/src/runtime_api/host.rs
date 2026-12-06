@@ -95,6 +95,14 @@ pub enum HostMessage {
     /// (`COMPOSITOR.output.setClearColor`). Sent while the config first
     /// loads, it is in force from the first frame.
     ClearColor([f32; 4]),
+    /// Draw and hit the Bottom, Top and Overlay layer surfaces of the output
+    /// named `output` this many logical pixels from where they are arranged
+    /// (`COMPOSITOR.output.set_layer_drift`). A reload puts them back.
+    LayerDrift {
+        output: String,
+        x: i32,
+        y: i32,
+    },
     /// Take the touchscreen touch in progress from the clients
     /// (`COMPOSITOR.input.takeTouch`).
     TakeTouch,

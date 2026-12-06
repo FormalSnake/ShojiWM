@@ -3426,6 +3426,9 @@ impl ShojiWM {
                 HostMessage::StartLocked => self.start_session_locked(),
                 HostMessage::TakeTouch => self.take_touch(),
                 HostMessage::ClearColor(color) => self.set_clear_color(color),
+                HostMessage::LayerDrift { output, x, y } => {
+                    self.set_layer_drift(&output, (x, y).into());
+                }
                 HostMessage::BackgroundEffect(config) => {
                     if self.configured_background_effect != config {
                         self.configured_background_effect = config;
@@ -3661,6 +3664,10 @@ impl ShojiWM {
         self.dnd.reset_views(Instant::now());
         self.config_cursor_override = None;
         self.set_clear_color(DEFAULT_CLEAR_COLOR);
+        let outputs = self.space.outputs().map(Output::name).collect::<Vec<_>>();
+        for output in outputs {
+            self.set_layer_drift(&output, Point::default());
+        }
         // The new config reports the hooks it listens to only when it has
         // any: start from none, so the old config's do not stay on.
         self.apply_runtime_event_config_update(RuntimeEventConfigUpdate::default());
@@ -3721,6 +3728,21 @@ impl ShojiWM {
             // The damage trackers only repaint what changed; the clear shows
             // wherever nothing is drawn.
             self.request_full_damage();
+            self.schedule_redraw();
+        }
+    }
+
+    fn set_layer_drift(&mut self, output_name: &str, drift: Point<i32, Logical>) {
+        let Some(output) = self
+            .space
+            .outputs()
+            .find(|output| output.name() == output_name)
+        else {
+            return;
+        };
+        if crate::layer_drift::set_output_layer_drift(output, drift) {
+            self.full_damage_pending_outputs
+                .insert(output_name.to_string());
             self.schedule_redraw();
         }
     }
@@ -4944,9 +4966,16 @@ impl ShojiWM {
         };
 
         if let Some(focus) = self
-            .layer_surface_under_with_policy(&layers, &output_geo, pos, upper_layers, true)
+            .layer_surface_under_with_policy(&layers, output, &output_geo, pos, upper_layers, true)
             .or_else(|| {
-                self.layer_surface_under_with_policy(&layers, &output_geo, pos, upper_layers, false)
+                self.layer_surface_under_with_policy(
+                    &layers,
+                    output,
+                    &output_geo,
+                    pos,
+                    upper_layers,
+                    false,
+                )
             })
         {
             return Some(focus);
@@ -5012,7 +5041,7 @@ impl ShojiWM {
                 .map(|(surface, loc)| (surface, loc.to_f64() + location.to_f64()));
         }
 
-        self.layer_surface_under_with_policy(&layers, &output_geo, pos, lower_layers, false)
+        self.layer_surface_under_with_policy(&layers, output, &output_geo, pos, lower_layers, false)
     }
 
     fn surface_has_popup_ancestor_for_hit_test(&self, surface: &WlSurface) -> bool {
@@ -5186,6 +5215,7 @@ impl ShojiWM {
     fn layer_surface_under_with_policy(
         &self,
         layers: &smithay::desktop::LayerMap,
+        output: &Output,
         output_geo: &Rectangle<i32, Logical>,
         pos: Point<f64, Logical>,
         target_layers: &[WlrLayer],
@@ -5196,10 +5226,11 @@ impl ShojiWM {
             .copied()
             .flat_map(|target_layer| layers.layers_on(target_layer).rev())
             .find_map(|layer| {
-                let layer_geo = layers.layer_geometry(layer).unwrap();
+                let arranged_geo = layers.layer_geometry(layer).unwrap();
+                let layer_geo = crate::layer_drift::layer_geometry(layers, output, layer).unwrap();
                 let keyboard_interactivity = layer.cached_state().keyboard_interactivity;
                 let is_full_output_cover =
-                    layer_geo.loc == (0, 0).into() && layer_geo.size == output_geo.size;
+                    arranged_geo.loc == (0, 0).into() && arranged_geo.size == output_geo.size;
 
                 if skip_noninteractive_fullscreen
                     && matches!(
@@ -5545,8 +5576,9 @@ impl ShojiWM {
         ]
         .into_iter()
         .find_map(|target_layer| {
-            let layer = layers.layer_under(target_layer, output_local)?;
-            let layer_geo = layers.layer_geometry(layer)?;
+            let layer =
+                crate::layer_drift::layer_under(&layers, output, target_layer, output_local)?;
+            let layer_geo = crate::layer_drift::layer_geometry(&layers, output, layer)?;
             let local = output_local - layer_geo.loc.to_f64();
             layer
                 .surface_under(local, WindowSurfaceType::ALL)

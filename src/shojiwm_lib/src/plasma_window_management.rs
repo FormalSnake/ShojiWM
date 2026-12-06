@@ -547,7 +547,7 @@ impl ShojiWM {
             let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL) else {
                 continue;
             };
-            let geometry = map.layer_geometry(layer)?;
+            let geometry = crate::layer_drift::layer_geometry(&map, output, layer)?;
             let output_loc = self.space.output_geometry(output)?.loc;
             return Some((output_loc.x + geometry.loc.x, output_loc.y + geometry.loc.y));
         }

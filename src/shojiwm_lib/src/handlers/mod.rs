@@ -885,7 +885,7 @@ impl ShojiWM {
                 self.space.outputs().find_map(|output| {
                     let map = layer_map_for_output(output);
                     let layer = map.layer_for_surface(&parent, WindowSurfaceType::TOPLEVEL)?;
-                    let layer_geo = map.layer_geometry(layer)?;
+                    let layer_geo = crate::layer_drift::layer_geometry(&map, output, layer)?;
                     let output_geo = self.space.output_geometry(output)?;
                     Some((output_geo.loc + layer_geo.loc, output_geo))
                 })

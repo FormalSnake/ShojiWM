@@ -10294,7 +10294,7 @@ fn layer_surface_logical_rect(
     layer_surface: &smithay::desktop::LayerSurface,
 ) -> Option<crate::ssd::LogicalRect> {
     let map = layer_map_for_output(output);
-    let geometry = map.layer_geometry(layer_surface)?;
+    let geometry = crate::layer_drift::layer_geometry(&map, output, layer_surface)?;
     let output_location = output.current_location();
     Some(crate::ssd::LogicalRect::new(
         output_location.x + geometry.loc.x,
@@ -11339,7 +11339,7 @@ fn protocol_background_effect_rects_for_layer(
         return Vec::new();
     };
     let map = layer_map_for_output(output);
-    let Some(layer_geo) = map.layer_geometry(layer_surface) else {
+    let Some(layer_geo) = crate::layer_drift::layer_geometry(&map, output, layer_surface) else {
         return Vec::new();
     };
     drop(map);
@@ -11483,7 +11483,7 @@ fn hash_layer_scene_contributors(
     let map = layer_map_for_output(output);
     let output_loc = output.current_location();
     for layer in layers {
-        let Some(geo) = map.layer_geometry(layer) else {
+        let Some(geo) = crate::layer_drift::layer_geometry(&map, output, layer) else {
             continue;
         };
         let rect = crate::ssd::LogicalRect::new(

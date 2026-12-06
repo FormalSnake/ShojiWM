@@ -1354,7 +1354,7 @@ impl ShojiWM {
             let output_name = output.name().to_string();
             let map = layer_map_for_output(output);
             for layer in map.layers() {
-                if let Some(geometry) = map.layer_geometry(layer) {
+                if let Some(geometry) = crate::layer_drift::layer_geometry(&map, output, layer) {
                     layers.push(self.snapshot_layer_surface(&output_name, layer, geometry));
                 }
             }
@@ -1372,7 +1372,7 @@ impl ShojiWM {
             let output_name = output.name().to_string();
             let map = layer_map_for_output(output);
             for layer in map.layers() {
-                let Some(geometry) = map.layer_geometry(layer) else {
+                let Some(geometry) = crate::layer_drift::layer_geometry(&map, output, layer) else {
                     continue;
                 };
                 let parent_id = layer_runtime_id(layer);

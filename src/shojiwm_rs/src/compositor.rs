@@ -1090,6 +1090,20 @@ impl OutputController {
         runtime::send(HostMessage::ClearColor(color.into().premultiplied()));
     }
 
+    /// `set_layer_drift(output, x, y)`: draw and hit the output's Bottom, Top
+    /// and Overlay layer surfaces `x`, `y` logical pixels from where they are
+    /// arranged, so a shell's static bars do not burn into an OLED panel.
+    /// Exclusive zones, windows and the Background layer stay where they are.
+    /// An output that is not there ignores it; a reload puts every output
+    /// back at `0, 0`.
+    pub fn set_layer_drift(&self, output: &str, x: i32, y: i32) {
+        runtime::send(HostMessage::LayerDrift {
+            output: output.to_string(),
+            x,
+            y,
+        });
+    }
+
     /// `create({ name?, width, height, scale? })`: add an output with no
     /// connector and return its name. It is an ordinary output from then on:
     /// clients see it, the display configuration places it (right of the
