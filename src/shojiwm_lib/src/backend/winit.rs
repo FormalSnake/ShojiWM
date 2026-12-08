@@ -1607,8 +1607,7 @@ pub fn init_winit(
                     let submit_elapsed_ms =
                         submit_started_at.elapsed().as_secs_f64() * 1000.0;
 
-                    state.space.refresh();
-                    state.apply_declared_window_outputs();
+                    state.refresh_space();
                     state.cleanup_popups_with_debug("winit-post-render");
                     state.pending_decoration_damage.clear();
                     state.clear_source_damage();

@@ -7,14 +7,6 @@
 //! then renders for the wrong one. Such a window enters only the outputs it was
 //! placed on. Smithay's rule still holds for the rest.
 
-use std::cell::RefCell;
-
-use smithay::{
-    desktop::{Window, space::SpaceElement},
-    output::{Output, WeakOutput},
-    utils::Rectangle,
-};
-
 use crate::state::ShojiWM;
 
 /// Whether a window enters `output`. `None` leaves it to overlap: no outputs
@@ -31,71 +23,77 @@ pub fn declared_entry(
     Some(declared.iter().any(|name| name == output))
 }
 
-/// The outputs `apply_declared_window_outputs` made a window leave.
-#[derive(Default)]
-struct LeftOutputs(RefCell<Vec<WeakOutput>>);
-
 impl ShojiWM {
-    /// Runs after `space.refresh()`, which re-enters a window on an output whose
-    /// overlap changed, so a window moving over an output it was not placed on is
-    /// left again in the same flush.
-    pub fn apply_declared_window_outputs(&mut self) {
-        let outputs: Vec<(Output, Rectangle<i32, smithay::utils::Logical>)> = self
-            .space
-            .outputs()
-            .filter_map(|output| Some((output.clone(), self.space.output_geometry(output)?)))
-            .collect();
-        let names: Vec<String> = outputs.iter().map(|(output, _)| output.name()).collect();
-        let windows: Vec<Window> = self.space.elements().cloned().collect();
-        for window in windows {
-            let Some(declared) = self
-                .window_decorations
-                .get(&window)
-                .and_then(|decoration| decoration.managed_window.visible_outputs.as_deref())
-            else {
-                continue;
-            };
-            let Some(bbox) = self.space.element_bbox(&window) else {
-                continue;
-            };
-            for (output, geometry) in &outputs {
-                match declared_entry(Some(declared), &names, &output.name()) {
-                    None => {}
-                    Some(true) => {
-                        // Entered again once declared there: smithay only enters on an
-                        // overlap that changed.
-                        let was_left =
-                            window.user_data().get::<LeftOutputs>().is_some_and(|left| {
-                                let mut left = left.0.borrow_mut();
-                                let before = left.len();
-                                left.retain(|weak| weak != output);
-                                left.len() != before
-                            });
-                        if was_left && let Some(mut overlap) = geometry.intersection(bbox) {
-                            overlap.loc -= bbox.loc;
-                            window.output_enter(output, overlap);
-                        }
-                    }
-                    Some(false) => {
-                        window.output_leave(output);
-                        window.user_data().insert_if_missing(LeftOutputs::default);
-                        if let Some(left) = window.user_data().get::<LeftOutputs>() {
-                            let mut left = left.0.borrow_mut();
-                            left.retain(WeakOutput::is_alive);
-                            if !left.iter().any(|weak| weak == output) {
-                                left.push(output.downgrade());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    /// `space.refresh()`, with a declared window entering only its outputs.
+    /// It must not enter another even for one flush: xwayland-satellite moves
+    /// an X window to the origin of each output it enters, and Wine then takes
+    /// a game for one on that output.
+    pub fn refresh_space(&mut self) {
+        let names: Vec<String> = self.space.outputs().map(|output| output.name()).collect();
+        let decorations = &self.window_decorations;
+        self.space.refresh_with(|window, output| {
+            let declared = decorations
+                .get(window)
+                .and_then(|decoration| decoration.managed_window.visible_outputs.as_deref());
+            declared_entry(declared, &names, &output.name()).unwrap_or(true)
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::{desktop::Space, output::Output};
+
+    fn output(name: &str) -> Output {
+        let output = Output::new(
+            name.into(),
+            smithay::output::PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: smithay::output::Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        );
+        output.change_current_state(
+            Some(smithay::output::Mode {
+                size: (100, 100).into(),
+                refresh: 60000,
+            }),
+            None,
+            None,
+            None,
+        );
+        output
+    }
+
+    #[test]
+    fn a_window_over_an_undeclared_output_never_enters_it() {
+        let client = crate::presentation_test_client::TestClient::new();
+        let window = client.window();
+        let (a, b) = (output("A"), output("B"));
+        let mut space = Space::default();
+        space.map_output(&a, (0, 0));
+        space.map_output(&b, (100, 0));
+        let existing = names(&["A", "B"]);
+        let mut declared = names(&["A"]);
+        let refresh = |space: &mut Space<_>, declared: &[String]| {
+            space.refresh_with(|_, output| {
+                declared_entry(Some(declared), &existing, &output.name()).unwrap_or(true)
+            })
+        };
+        for x in [50, 60, 70] {
+            space.map_element(window.clone(), (x, 0), false);
+            refresh(&mut space, &declared);
+            assert_eq!(space.outputs_for_element(&window), vec![a.clone()]);
+        }
+        declared.push("B".into());
+        refresh(&mut space, &declared);
+        let mut on = space.outputs_for_element(&window);
+        on.sort_by_key(|output| output.name());
+        assert_eq!(on, vec![a, b]);
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| name.to_string()).collect()

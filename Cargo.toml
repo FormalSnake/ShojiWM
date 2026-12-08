@@ -11,8 +11,8 @@ members = [
 # The smithay fork, pinned once for every crate that uses it: bump the rev
 # here only, or two copies of smithay end up in one build.
 [workspace.dependencies]
-smithay = { git = "https://github.com/FormalSnake/smithay.git", rev = "8749b334461ab54174b635c84da02fda55076dca" }
-smithay-drm-extras = { git = "https://github.com/FormalSnake/smithay.git", rev = "8749b334461ab54174b635c84da02fda55076dca", default-features = false }
+smithay = { git = "https://github.com/FormalSnake/smithay.git", rev = "5f0e6ebf79d2f3f22a37c321ffc4778af7101bbc" }
+smithay-drm-extras = { git = "https://github.com/FormalSnake/smithay.git", rev = "5f0e6ebf79d2f3f22a37c321ffc4778af7101bbc", default-features = false }
 
 # Iteration profile for the edit-test loop: same optimization level, but
 # parallel codegen, no LTO, and incremental rebuilds. Runtime perf is close

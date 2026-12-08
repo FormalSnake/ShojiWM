@@ -5288,7 +5288,7 @@ dependencies = [
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/FormalSnake/smithay.git?rev=8749b334461ab54174b635c84da02fda55076dca#8749b334461ab54174b635c84da02fda55076dca"
+source = "git+https://github.com/FormalSnake/smithay.git?rev=5f0e6ebf79d2f3f22a37c321ffc4778af7101bbc#5f0e6ebf79d2f3f22a37c321ffc4778af7101bbc"
 dependencies = [
  "aliasable",
  "appendlist",
@@ -5406,7 +5406,7 @@ dependencies = [
 [[package]]
 name = "smithay-drm-extras"
 version = "0.1.0"
-source = "git+https://github.com/FormalSnake/smithay.git?rev=8749b334461ab54174b635c84da02fda55076dca#8749b334461ab54174b635c84da02fda55076dca"
+source = "git+https://github.com/FormalSnake/smithay.git?rev=5f0e6ebf79d2f3f22a37c321ffc4778af7101bbc#5f0e6ebf79d2f3f22a37c321ffc4778af7101bbc"
 dependencies = [
  "drm",
 ]
