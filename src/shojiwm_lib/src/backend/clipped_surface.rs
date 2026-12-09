@@ -313,21 +313,27 @@ const COLOR_UNIFORM_NAMES: [&str; 7] = [
 /// (untagged, or sRGB in sRGB primaries).
 fn color_uniforms(image_description: Option<crate::color::ImageDescription>) -> SurfaceColor {
     let target = crate::color::render_color_target();
-    // Into sRGB-relative values, whatever the compositing primaries are. The
-    // compositing space treats its values as sRGB-relative content that the
-    // encode then shows in `RenderColorTarget::primaries` — exact sRGB, or
-    // stretched over the panel's native gamut. Converting tagged content
-    // exactly into native primaries instead would leave it out of that
-    // stretch, and Chrome, which hands over even its SDR UI as PQ/BT.2020 on
-    // an HDR output, looked duller than every untagged window next to it. A
-    // per-pixel guess at "SDR-looking" pixels cannot tell UI from video
-    // midtones and bands at its threshold; one linear map for everything
-    // cannot.
-    let src_to_compositing = |primaries: crate::color::ColorPrimaries| {
+    // The encode shows compositing values in `RenderColorTarget::primaries`:
+    // exact sRGB, or stretched over the panel's native gamut, a choice made
+    // for SDR. Tagged SDR goes in as sRGB-relative values so that stretch
+    // reaches it as it reaches untagged windows: Chrome hands over even its
+    // SDR UI as PQ/BT.2020 at SDR levels on an HDR output, and converted
+    // exactly it looked duller than every untagged window next to it. Content
+    // that claims levels past SDR white (`exceeds_sdr`, what auto HDR switches
+    // on) was graded in its own primaries, and stretching those is a colour
+    // error, so it goes in exactly, into the primaries the encode shows. The
+    // choice is per surface: a per-pixel guess at "SDR-looking" pixels cannot
+    // tell UI from video midtones and bands at its threshold.
+    let src_to_compositing = |description: &crate::color::ImageDescription| {
+        let into = if description.exceeds_sdr() {
+            target.primaries
+        } else {
+            crate::color::primaries::SRGB
+        };
         crate::color::colorimetry::to_gl_mat3(
             &crate::color::colorimetry::chromaticity_conversion_matrix(
-                primaries.chromaticities(),
-                crate::color::primaries::SRGB,
+                description.primaries.chromaticities(),
+                into,
             ),
         )
     };
@@ -367,7 +373,7 @@ fn color_uniforms(image_description: Option<crate::color::ImageDescription>) -> 
                     target.headroom,
                     target.encode_gamma,
                 ],
-                src_to_compositing: src_to_compositing(description.primaries),
+                src_to_compositing: src_to_compositing(&description),
             }
         }
         None => SurfaceColor {
@@ -380,7 +386,7 @@ fn color_uniforms(image_description: Option<crate::color::ImageDescription>) -> 
                 target.headroom,
                 target.encode_gamma,
             ],
-            src_to_compositing: src_to_compositing(crate::color::ColorPrimaries::Srgb),
+            src_to_compositing: src_to_compositing(&crate::color::ImageDescription::SRGB),
         },
     }
 }
@@ -1664,10 +1670,11 @@ mod tests {
         assert_eq!(snapped_with_absolute_global.height, 600.0);
     }
 
-    /// Tagged content becomes sRGB-relative values on every target, so the
-    /// native-gamut stretch reaches it as it reaches untagged windows.
+    /// Tagged SDR becomes sRGB-relative values on every target, so the
+    /// native-gamut stretch reaches it as it reaches untagged windows; HDR
+    /// content goes into the target's own primaries and keeps its colours.
     #[test]
-    fn tagged_content_is_converted_to_srgb_relative_values_on_every_target() {
+    fn tagged_sdr_is_stretched_with_untagged_windows_and_hdr_content_is_not() {
         use crate::color::colorimetry::{chromaticity_conversion_matrix, to_gl_mat3};
         use crate::color::primaries::{BT2020, Chromaticity, PrimariesChromaticities, SRGB};
 
@@ -1707,6 +1714,14 @@ mod tests {
                     primaries,
                 });
             assert_eq!(color_uniforms(Some(pq_bt2020)).src_to_compositing, expected);
+            let graded = crate::color::ImageDescription {
+                max_cll: Some(1000),
+                ..pq_bt2020
+            };
+            assert_eq!(
+                color_uniforms(Some(graded)).src_to_compositing,
+                to_gl_mat3(&chromaticity_conversion_matrix(BT2020, primaries))
+            );
         }
     }
 }

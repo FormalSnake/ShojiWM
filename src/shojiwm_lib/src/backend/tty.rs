@@ -1788,8 +1788,10 @@ fn output_scanout_state(facts: ScanoutFacts<'_>) -> crate::ssd::OutputScanoutSta
 /// composite of it alone is a copy and it may go out as it is. That takes
 /// BT.2020 PQ, SDR white where the output puts it (the encode maps the
 /// content's reference white there), a peak the display shows without the
-/// BT.2390 roll-off, and SDR shown in sRGB primaries rather than stretched
-/// over the panel's gamut, which the encode would apply to the content too.
+/// BT.2390 roll-off, and primaries the encode gives back unchanged: always
+/// for content past SDR white, which goes into the compositing space in the
+/// primaries the encode shows, and for tagged SDR only while SDR is shown in
+/// sRGB primaries rather than stretched over the panel's gamut.
 fn hdr_passthrough_matches(
     mode: &crate::color::OutputColorMode,
     description: Option<&crate::color::ImageDescription>,
@@ -1808,7 +1810,7 @@ fn hdr_passthrough_matches(
             && description.tf == crate::color::TransferCharacteristics::St2084Pq
             && (description.effective_luminances().reference - sdr_white_luminance).abs() <= 1.0
             && description.content_peak_nits() <= max_display_luminance
-            && sdr_primaries == crate::color::primaries::SRGB
+            && (description.exceeds_sdr() || sdr_primaries == crate::color::primaries::SRGB)
     })
 }
 
@@ -1855,13 +1857,23 @@ fn note_fullscreen_fast_path_reject(output_name: &str, reason: Option<(&'static 
         return;
     }
     if let Some(kind) = kind {
-        tracing::debug!(
-            output = %output_name,
-            kind,
-            detail,
-            still = !kind_changed,
-            "fullscreen fast path rejected"
-        );
+        if direct_scanout_debug_enabled() {
+            tracing::info!(
+                output = %output_name,
+                kind,
+                detail,
+                still = !kind_changed,
+                "fullscreen fast path rejected"
+            );
+        } else {
+            tracing::debug!(
+                output = %output_name,
+                kind,
+                detail,
+                still = !kind_changed,
+                "fullscreen fast path rejected"
+            );
+        }
     }
     guard.insert(output_name.to_string(), (kind, detail.to_string(), now));
 }
@@ -4340,6 +4352,28 @@ mod auto_hdr_tests {
         ));
         assert!(!hdr_passthrough_matches(&OutputColorMode::Sdr, Some(&pq)));
         assert!(!hdr_passthrough_matches(&mode, None));
+        // SDR stretched over the panel's gamut: graded content is not, so it
+        // still goes out as it is, and a bare PQ tag is stretched.
+        let native = OutputColorMode::Hdr10 {
+            max_display_luminance: 455.0,
+            min_display_luminance: 0.005,
+            sdr_white_luminance: 203.0,
+            sdr_primaries: primaries::PrimariesChromaticities {
+                green: primaries::Chromaticity { x: 0.265, y: 0.690 },
+                ..primaries::SRGB
+            },
+        };
+        assert!(hdr_passthrough_matches(&native, Some(&pq)));
+        let sdr_levels = ImageDescription {
+            luminances: Some(crate::color::Luminances {
+                min: 0.005,
+                max: 203.0,
+                reference: 203.0,
+            }),
+            ..description(TransferCharacteristics::St2084Pq)
+        };
+        assert!(hdr_passthrough_matches(&mode, Some(&sdr_levels)));
+        assert!(!hdr_passthrough_matches(&native, Some(&sdr_levels)));
     }
 }
 
@@ -7315,6 +7349,13 @@ fn render_surface_frame(
                         candidate_description,
                     ) =>
             {
+                note_fullscreen_fast_path_reject(
+                    output.name().as_str(),
+                    Some((
+                        "color-transform",
+                        format!("{candidate_description:?} on {output_color_mode:?}"),
+                    )),
+                );
                 Some(crate::ssd::OutputScanoutState::ColorTransform)
             }
             Ok(_) => None,
