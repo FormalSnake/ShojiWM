@@ -107,6 +107,33 @@ fn inset_rect(rect: Rectangle<i32, Physical>, inset: i32) -> Option<Rectangle<i3
     })
 }
 
+/// How far in from a surface's own opaque regions they still hold on the
+/// clipped quad, or None when its pixels do not map onto the quad one to
+/// one. At a fractional scale the slot the quad is unioned with rounds up to
+/// 2 px past the surface's own geometry; the UV compensation then snaps
+/// texel N onto pixel N and repeats the edge texel (see
+/// `compute_sample_uv_compensation`), so a texel's opaque claim can land up
+/// to that far from where the surface element put it.
+fn opaque_inset(
+    surface: Rectangle<i32, Physical>,
+    quad: Rectangle<i32, Physical>,
+    uv_compensation: bool,
+) -> Option<i32> {
+    let grown_w = quad.size.w - surface.size.w;
+    let grown_h = quad.size.h - surface.size.h;
+    if surface.loc != quad.loc
+        || !(0..=SAMPLE_UV_COMPENSATION_MAX_PX).contains(&grown_w)
+        || !(0..=SAMPLE_UV_COMPENSATION_MAX_PX).contains(&grown_h)
+    {
+        return None;
+    }
+    Some(if uv_compensation || grown_w > 0 || grown_h > 0 {
+        SAMPLE_UV_COMPENSATION_MAX_PX
+    } else {
+        0
+    })
+}
+
 /// Pixels, relative to the element's origin, that the clip shader leaves at
 /// full coverage: the mask rect (and the slot rect when `rect_bounds`)
 /// shrunk past the mask's anti-aliased edge, less a radius square at every
@@ -1084,10 +1111,16 @@ impl Element for ClippedSurfaceElement {
         if !self.trust_opaque_regions
             || inner.alpha() < 1.0
             || inner.transform() != Transform::Normal
-            || inner.geometry(scale) != self.geometry
         {
             return OpaqueRegions::default();
         }
+        let Some(inset) = opaque_inset(
+            inner.geometry(scale),
+            self.geometry,
+            self.sample_uv_compensation_enabled > 0.5,
+        ) else {
+            return OpaqueRegions::default();
+        };
         let inner_regions = inner.opaque_regions(scale);
         if inner_regions.is_empty() {
             return OpaqueRegions::default();
@@ -1100,14 +1133,6 @@ impl Element for ClippedSurfaceElement {
             self.output_scale,
             self.clip_scale,
         );
-        // UV compensation stretches sampling by up to 2 px (see
-        // `compute_sample_uv_compensation`), so a texel's opaque claim can
-        // land up to that far from where the surface element put it.
-        let inset = if self.sample_uv_compensation_enabled > 0.5 {
-            SAMPLE_UV_COMPENSATION_MAX_PX
-        } else {
-            0
-        };
         inner_regions
             .iter()
             .filter_map(|region| inset_rect(*region, inset))
@@ -1303,6 +1328,17 @@ mod tests {
             width,
             height,
         }
+    }
+
+    #[test]
+    fn opaque_regions_hold_on_a_quad_rounded_up_at_a_fractional_scale() {
+        let rect = |x, y, w, h| Rectangle::<i32, Physical>::new((x, y).into(), (w, h).into());
+        let surface = rect(270, 17, 483, 733);
+        assert_eq!(super::opaque_inset(surface, surface, false), Some(0));
+        assert_eq!(super::opaque_inset(surface, surface, true), Some(2));
+        assert_eq!(super::opaque_inset(surface, rect(270, 17, 485, 734), true), Some(2));
+        assert_eq!(super::opaque_inset(surface, rect(270, 17, 486, 733), true), None);
+        assert_eq!(super::opaque_inset(surface, rect(269, 17, 485, 733), true), None);
     }
 
     #[test]
