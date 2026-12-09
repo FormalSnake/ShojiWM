@@ -324,6 +324,19 @@ composited frame of a tearing window is flipped asynchronously instead of the
 client's buffer. In a Rust config it is the `direct_scanout` field of
 `RuntimeOutputConfig`.
 
+`OutputInfo.scanout` says whether a fullscreen window's buffer went onto a plane
+in the output's last frame: `"primary"` or `"overlay"`, or why the frame was
+composited: `"noCandidate"` (no window fullscreen over the whole output),
+`"layerSurface"` (a toast, bar or popup over it), `"cursor"`, `"floatingWindow"`,
+`"effect"`, `"colorTransform"` (an HDR encode or ICC profile, or content that
+needs converting), `"transform"` (size, scale or rotation differ),
+`"formatRefused"` (the buffer is shared memory or no plane takes its format), `"disabled"`, `"animation"`, `"capture"` or `"locked"`.
+`OutputInfo.tearing` says whether its frames go out as async flips:
+`"active"`, or `"notCapable"`, `"noCandidate"`, `"notAllowed"` (neither the
+client nor `allowTearing` asks for it), `"cursorVisible"`, `"locked"`,
+`"composition"`, `"animation"`, or `"recovering"` while the driver refuses async
+flips and frames go out synced. Both change only when the state does.
+
 ## Switching panels off (DPMS)
 
 `mode: 'disabled'` takes an output out of the desktop, so its windows move

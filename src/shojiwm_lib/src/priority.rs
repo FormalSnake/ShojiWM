@@ -202,10 +202,12 @@ mod tests {
     fn without_either_limit_the_thread_is_left_as_it_was() {
         let before = std::thread::spawn(attr).join().unwrap();
         let (raised, child) = raise_with(0, 0);
-        assert_eq!(raised.sched_policy, SCHED_OTHER);
+        // The policy is the one the test runs under, which is SCHED_IDLE
+        // under a shell started that way (an ssh session at idle priority).
+        assert_eq!(raised.sched_policy, before.sched_policy);
         assert_eq!(raised.sched_nice, before.sched_nice);
         assert_eq!(raised.sched_flags & SCHED_FLAG_RESET_ON_FORK, 0);
-        assert_eq!(child.sched_policy, SCHED_OTHER);
+        assert_eq!(child.sched_policy, before.sched_policy);
     }
 
     #[test]

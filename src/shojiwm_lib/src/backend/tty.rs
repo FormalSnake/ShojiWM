@@ -1454,19 +1454,47 @@ pub(crate) fn fullscreen_scanout_window(
     output_geo: smithay::utils::Rectangle<i32, Logical>,
     scale: smithay::utils::Scale<f64>,
 ) -> Option<smithay::desktop::Window> {
+    fullscreen_scanout_candidate(
+        space,
+        window_decorations,
+        windows_top_to_bottom,
+        closing_snapshot_count,
+        output,
+        output_geo,
+        scale,
+    )
+    .ok()
+}
+
+/// [`fullscreen_scanout_window`], or the scanout state that names why there is
+/// no such window.
+fn fullscreen_scanout_candidate(
+    space: &smithay::desktop::Space<smithay::desktop::Window>,
+    window_decorations: &std::collections::HashMap<
+        smithay::desktop::Window,
+        crate::ssd::WindowDecorationState,
+    >,
+    windows_top_to_bottom: &[smithay::desktop::Window],
+    closing_snapshot_count: usize,
+    output: &Output,
+    output_geo: smithay::utils::Rectangle<i32, Logical>,
+    scale: smithay::utils::Scale<f64>,
+) -> Result<smithay::desktop::Window, crate::ssd::OutputScanoutState> {
+    use crate::ssd::OutputScanoutState;
     // Closing-window animations draw above live windows; let the normal
     // pipeline run while one is active. Count must be scoped to THIS output —
     // see `closing_snapshots_on_output`.
     let output_name = output.name();
     // `kind` is the edge-trigger key (stable across frames of one animation);
     // `detail` carries the numbers and is only printed when the kind changes.
-    let reject = |kind: &'static str, detail: String| {
+    let reject = |kind: &'static str, state: OutputScanoutState, detail: String| {
         note_fullscreen_fast_path_reject(output_name.as_str(), Some((kind, detail)));
-        None
+        Err(state)
     };
     if closing_snapshot_count != 0 {
         return reject(
             "closing-snapshot",
+            OutputScanoutState::Animation,
             format!("closing snapshots on output: {closing_snapshot_count}"),
         );
     }
@@ -1488,7 +1516,11 @@ pub(crate) fn fullscreen_scanout_window(
                 .into_iter()
                 .any(|popup| crate::state::logical_rect_intersects_output(popup, output_geo))
     }) else {
-        return reject("no-window", "no renderable window on output".to_string());
+        return reject(
+            "no-window",
+            OutputScanoutState::NoCandidate,
+            "no renderable window on output".to_string(),
+        );
     };
     let describe = |window: &smithay::desktop::Window| {
         window
@@ -1518,6 +1550,7 @@ pub(crate) fn fullscreen_scanout_window(
     let Some(toplevel) = window.toplevel() else {
         return reject(
             "no-toplevel",
+            OutputScanoutState::NoCandidate,
             format!("topmost window has no xdg toplevel: {}", describe(window)),
         );
     };
@@ -1537,12 +1570,24 @@ pub(crate) fn fullscreen_scanout_window(
         (committed, pending)
     };
     if !fullscreen {
+        let state = if pending_fullscreen {
+            OutputScanoutState::Animation
+        } else if windows_top_to_bottom
+            .iter()
+            .filter(|other| *other != window)
+            .any(|other| window_fullscreen_on(space, other, output_geo))
+        {
+            OutputScanoutState::FloatingWindow
+        } else {
+            OutputScanoutState::NoCandidate
+        };
         return reject(
             if pending_fullscreen {
                 "not-committed"
             } else {
                 "not-fullscreen"
             },
+            state,
             format!(
                 "topmost window not committed fullscreen (pending_fullscreen={pending_fullscreen}): {}",
                 describe(window)
@@ -1555,6 +1600,7 @@ pub(crate) fn fullscreen_scanout_window(
     let Some(geometry) = space.element_geometry(window) else {
         return reject(
             "no-geometry",
+            OutputScanoutState::NoCandidate,
             format!("fullscreen window has no geometry: {}", describe(window)),
         );
     };
@@ -1564,8 +1610,15 @@ pub(crate) fn fullscreen_scanout_window(
         // root/client rects, the xdg geometry/bbox (client-side offsets such
         // as subsurfaces above the surface) and whether an animation is live.
         let decoration = window_decorations.get(window);
+        let state =
+            if decoration.is_some_and(|decoration| decoration.managed_window_animation_active) {
+                OutputScanoutState::Animation
+            } else {
+                OutputScanoutState::Transform
+            };
         return reject(
             "not-covering",
+            state,
             format!(
                 "fullscreen window does not cover output: geometry={geometry:?} output={output_geo:?} \
                  xdg_geometry={:?} bbox={:?} root={:?} client={:?} managed_rect={:?} animation_active={:?} {}",
@@ -1581,7 +1634,9 @@ pub(crate) fn fullscreen_scanout_window(
     }
     // No animation transform/fade: effect and transform elements cannot ride
     // direct scanout, so fall back to compositing until the window settles.
-    let decoration = window_decorations.get(window)?;
+    let Some(decoration) = window_decorations.get(window) else {
+        return Err(OutputScanoutState::NoCandidate);
+    };
     let visual_state = window_visual_state(
         decoration.layout.root.rect,
         decoration.visual_transform,
@@ -1591,6 +1646,7 @@ pub(crate) fn fullscreen_scanout_window(
     if !is_identity_visual_geometry(visual_state) || visual_state.opacity < 1.0 {
         return reject(
             "animating",
+            OutputScanoutState::Animation,
             format!(
                 "fullscreen window animating: visual={visual_state:?} root={:?} {}",
                 decoration.layout.root.rect,
@@ -1599,7 +1655,112 @@ pub(crate) fn fullscreen_scanout_window(
         );
     }
     note_fullscreen_fast_path_reject(output_name.as_str(), None);
-    Some(window.clone())
+    Ok(window.clone())
+}
+
+/// Whether `window` is committed fullscreen and covers `output_geo`.
+fn window_fullscreen_on(
+    space: &smithay::desktop::Space<smithay::desktop::Window>,
+    window: &smithay::desktop::Window,
+    output_geo: smithay::utils::Rectangle<i32, Logical>,
+) -> bool {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    window.toplevel().is_some_and(|toplevel| {
+        toplevel.with_committed_state(|state| {
+            state.is_some_and(|state| state.states.contains(State::Fullscreen))
+        })
+    }) && space
+        .element_geometry(window)
+        .is_some_and(|geometry| geometry.intersection(output_geo) == Some(output_geo))
+}
+
+/// What [`output_scanout_state`] decides from, for one rendered frame.
+struct ScanoutFacts<'a> {
+    /// The output has planes of its own: a DRM output not shown from another GPU.
+    planes: bool,
+    /// The output's `directScanout` setting lets client buffers onto planes.
+    config_allows: bool,
+    locked: bool,
+    capture_mirrored: bool,
+    /// Why there is no fullscreen window to scan out, if there is none.
+    blocked: Option<crate::ssd::OutputScanoutState>,
+    /// Something is drawn over the fullscreen window: `Some(true)` for the
+    /// compositor's own overlay, `Some(false)` for layer surfaces.
+    covered: Option<bool>,
+    /// The fullscreen window's root surface, when it is the candidate.
+    root: Option<&'a Id>,
+    /// That surface's buffer is shared memory, which no plane can take.
+    root_shm: bool,
+    elements: &'a [TtyRenderElements],
+    result: &'a TtyRenderFrameResult,
+}
+
+/// Whether a fullscreen window's buffer went onto a plane this frame and, if
+/// not, why the frame was composited.
+fn output_scanout_state(facts: ScanoutFacts<'_>) -> crate::ssd::OutputScanoutState {
+    use crate::ssd::OutputScanoutState as Scanout;
+    use smithay::backend::renderer::element::RenderElementPresentationState as Presented;
+    if !facts.planes || !facts.config_allows {
+        return Scanout::Disabled;
+    }
+    if facts.locked {
+        return Scanout::Locked;
+    }
+    if facts.capture_mirrored {
+        return Scanout::Capture;
+    }
+    if facts.result.primary_scanout {
+        return Scanout::Primary;
+    }
+    if let Some(reason) = facts.blocked {
+        return reason;
+    }
+    if let Some(own_overlay) = facts.covered {
+        return if own_overlay {
+            Scanout::Effect
+        } else {
+            Scanout::LayerSurface
+        };
+    }
+    let Some(root) = facts.root else {
+        return Scanout::NoCandidate;
+    };
+    let Some(root_index) = facts
+        .elements
+        .iter()
+        .position(|element| element.id() == root)
+    else {
+        return Scanout::Effect;
+    };
+    let presented = |element: &TtyRenderElements| {
+        facts
+            .result
+            .states
+            .element_render_state(element.id().clone())
+            .map(|state| state.presentation_state)
+    };
+    match presented(&facts.elements[root_index]) {
+        Some(Presented::ZeroCopy) => return Scanout::Overlay,
+        Some(Presented::Rendering { reason: Some(_) }) => return Scanout::FormatRefused,
+        _ if facts.root_shm => return Scanout::FormatRefused,
+        _ => {}
+    }
+    // Elements come topmost first: the first one drawn over the root is what
+    // kept it off the primary plane.
+    let above = facts.elements[..root_index].iter().find(|element| {
+        !matches!(element, TtyRenderElements::Damage(_))
+            && matches!(presented(element), Some(Presented::Rendering { .. }))
+    });
+    match above {
+        Some(
+            TtyRenderElements::Cursor(_)
+            | TtyRenderElements::HdrCursor(_)
+            | TtyRenderElements::TransformedCursor(_),
+        ) => Scanout::Cursor,
+        Some(TtyRenderElements::HdrEncode(_)) => Scanout::ColorTransform,
+        Some(_) => Scanout::Effect,
+        None => Scanout::Transform,
+    }
 }
 
 /// Per output: the last rejection kind, the last logged detail, and when it
@@ -1775,6 +1936,10 @@ struct SurfaceData {
     /// `queue_tty_redraws`).
     tearing_active: bool,
     vrr: vrr::VrrSwitch,
+    /// What the last frame said about scanout and tearing, published with the
+    /// outputs whenever either changes.
+    scanout: crate::ssd::OutputScanoutState,
+    tearing: crate::ssd::OutputTearingState,
     /// Whether the last real render assigned the cursor to the DRM cursor
     /// plane. Gates the cursor fast path: a position-only plane commit is
     /// meaningless while the cursor is composited into the primary plane.
@@ -2150,6 +2315,8 @@ impl SurfaceData {
             supports_async_flip,
             tearing_active: false,
             vrr: vrr::VrrSwitch::default(),
+            scanout: crate::ssd::OutputScanoutState::default(),
+            tearing: crate::ssd::OutputTearingState::default(),
             cursor_on_plane: false,
             last_cursor_hotspot: Point::default(),
             cursor_move_pending: false,
@@ -4084,31 +4251,32 @@ mod direct_scanout_setting_tests {
         SurfaceDmabufFeedback { render, scanout }
     }
 
-    fn client_planes(config: Option<bool>, hdr_encode: bool) -> bool {
+    fn client_planes(config: Option<bool>, icc: bool) -> bool {
         let config = config.map(|on| self::config(Some(on)));
-        !hdr_encode
-            && client_planes_allowed(with_direct_scanout_setting(
-                TTY_FRAME_FLAGS,
-                config.as_ref(),
-            ))
+        !icc && client_planes_allowed(with_direct_scanout_setting(
+            TTY_FRAME_FLAGS,
+            config.as_ref(),
+        ))
     }
 
+    /// An HDR10 output keeps the scanout tranche: what it composites decides
+    /// per frame, and a passthrough frame puts the buffer on a plane.
     #[test]
     fn an_output_sends_one_feedback_for_as_long_as_its_setting_holds() {
         let feedback = feedback();
-        for (config, hdr_encode, scanout) in [
+        for (config, icc, scanout) in [
             (None, false, true),
             (Some(true), false, true),
             (Some(false), false, false),
             (Some(true), true, false),
         ] {
-            let sent = output_dmabuf_feedback(&feedback, client_planes(config, hdr_encode));
+            let sent = output_dmabuf_feedback(&feedback, client_planes(config, icc));
             let expected = if scanout {
                 &feedback.scanout
             } else {
                 &feedback.render
             };
-            assert!(sent == expected, "{config:?} hdr {hdr_encode}");
+            assert!(sent == expected, "{config:?} icc {icc}");
         }
         // A frame that kept the buffer off the primary plane (an overlay over a fullscreen
         // window drops the primary flag for that frame) leaves the feedback alone.
@@ -4901,7 +5069,7 @@ fn submit_deferred_frame(
     };
     match submit_error {
         None => {
-            if note_vrr_rejection(surface) {
+            if note_vrr_rejection(surface) | note_async_rejection(surface) {
                 loop_handle.insert_idle(|state| state.sync_runtime_display_state());
             }
             let now = Duration::from(state.clock.now());
@@ -6560,11 +6728,12 @@ fn render_surface_frame(
     // as a plain `bool`: the fullscreen fast-path decision below needs it, and
     // by that point `state` has been partially destructured into the scene
     // borrows, so a fresh `state.output_color` lookup there would not compile.
+    let output_color_mode = state
+        .output_color
+        .get(output.name().as_str())
+        .map(|color| color.mode);
     let output_is_hdr = matches!(
-        state
-            .output_color
-            .get(output.name().as_str())
-            .map(|color| color.mode),
+        output_color_mode,
         Some(crate::color::OutputColorMode::Hdr10 { .. })
     );
     // An SDR output with a monitor ICC profile goes through the encode stage
@@ -6954,30 +7123,21 @@ fn render_surface_frame(
         // must temporarily force compositing and synced flips until it goes
         // away. Only a plan that shows the output's own window stack has one.
         //
-        // The fullscreen fast path is unsafe on an HDR10 output because it
-        // renders the client as a BARE surface tree (`window::surface_elements`,
-        // a plain `WaylandSurfaceRenderElement`) instead of going through
-        // `clipped_surface_elements`, which is the only path that carries the
-        // surface's `image_description` into the shader's `src_transfer`
-        // uniform. The tag is silently dropped.
-        //
-        // On an SDR output that costs nothing: untagged and sRGB-tagged content
-        // decode identically. On HDR10 it is actively destructive. ShojiWM
-        // advertises PQ/BT.2020 through `wp_color_manager_v1` as soon as any
-        // output sets `hdr: true` (see `hdr_experiment_enabled`), so a client
-        // that asks — mpv with `target-colorspace-hint`, which is its default —
-        // hands over genuine PQ pixels. Losing the tag makes the HDR pipeline
-        // decode them as sRGB and re-encode: measured 9/9/2026 on a 4K HDR
-        // remux, shadows came out 2.4x too bright and a frame graded to
-        // 133 cd/m2 emerged at 46, which reads as washed out with grain in the
-        // darks.
-        //
-        // Skipping the fast path here costs nothing real. Its entire purpose is
-        // to collapse the frame to one scanout-capable element, and HDR outputs
-        // set `FrameFlags::empty()` before `render_frame` (nothing may bypass
-        // the PQ encode pass), so plane promotion cannot happen on them at all.
-        let fullscreen_window = if composition_plan.has_default_windows() && !output_encoded {
-            fullscreen_scanout_window(
+        // The fast path renders the client as a BARE surface tree
+        // (`window::surface_elements`, a plain `WaylandSurfaceRenderElement`)
+        // instead of going through `clipped_surface_elements`, which is the
+        // only path that carries the surface's `image_description` into the
+        // shader's `src_transfer` uniform. Content that needs converting for
+        // the output (PQ or scRGB on an SDR output, anything on one with an
+        // encode pass) would reach the screen as raw signal values: measured
+        // 9/9/2026 on a 4K HDR remux, shadows came out 2.4x too bright and a
+        // frame graded to 133 cd/m2 emerged at 46. Such a window keeps the
+        // composited path.
+        let composition_drawn = !composition_plan.has_default_windows();
+        let fullscreen_candidate = if composition_drawn {
+            Err(crate::ssd::OutputScanoutState::Effect)
+        } else {
+            fullscreen_scanout_candidate(
                 space,
                 window_decorations,
                 &windows_top_to_bottom,
@@ -6986,9 +7146,30 @@ fn render_surface_frame(
                 output_geo,
                 scale,
             )
-        } else {
-            None
         };
+        let candidate_surface = fullscreen_candidate
+            .as_ref()
+            .ok()
+            .and_then(|window| window.toplevel())
+            .map(|toplevel| toplevel.wl_surface().clone());
+        let candidate_description = candidate_surface
+            .as_ref()
+            .and_then(crate::protocols::color_management::surface_image_description);
+        let fullscreen_blocked = match &fullscreen_candidate {
+            Err(reason) => Some(*reason),
+            Ok(_)
+                if output_encoded
+                    || crate::backend::clipped_surface::needs_color_conversion(
+                        candidate_description,
+                    ) =>
+            {
+                Some(crate::ssd::OutputScanoutState::ColorTransform)
+            }
+            Ok(_) => None,
+        };
+        let fullscreen_window = fullscreen_candidate
+            .ok()
+            .filter(|_| fullscreen_blocked.is_none());
         note_fullscreen_fast_path_transition(output.name().as_str(), fullscreen_window.is_some());
 
         let close_debug = crate::env_flag!("SHOJI_CLOSE_DEBUG");
@@ -7430,6 +7611,7 @@ fn render_surface_frame(
         elements.extend(error_background_elements);
         elements.extend(fps_overlay_elements);
         elements.extend(cursor_elements);
+        let capture_mirrored = mirrored_display_content.is_some();
         if let Some(mirrored_display_content) = mirrored_display_content {
             elements.extend(mirrored_display_content);
         } else {
@@ -7595,22 +7777,22 @@ fn render_surface_frame(
         // `wp_tearing_control` hint. Driving the decision from config (rather than requiring the
         // client hint) lets X11/Xwayland games — which never send `wp_tearing_control` — tear too.
         // `SHOJI_FORCE_TEARING` still forces it on for testing.
-        let should_tear = surface.supports_async_flip
-            && !cursor_visible
-            && fullscreen_scanout_candidate.is_some_and(|window| {
-                if tearing_forced {
-                    return true;
-                }
-                window_decorations
-                    .get(window)
-                    .and_then(|decoration| decoration.managed_window.allow_tearing)
-                    .unwrap_or_else(|| {
-                        window
-                            .toplevel()
-                            .map(|toplevel| toplevel.wl_surface())
-                            .is_some_and(crate::protocols::tearing_control::surface_prefers_tearing)
-                    })
-            });
+        let tearing_allowed = fullscreen_scanout_candidate.is_some_and(|window| {
+            if tearing_forced {
+                return true;
+            }
+            window_decorations
+                .get(window)
+                .and_then(|decoration| decoration.managed_window.allow_tearing)
+                .unwrap_or_else(|| {
+                    window
+                        .toplevel()
+                        .map(|toplevel| toplevel.wl_surface())
+                        .is_some_and(crate::protocols::tearing_control::surface_prefers_tearing)
+                })
+        });
+        let should_tear =
+            surface.supports_async_flip && !cursor_visible && !locked && tearing_allowed;
         surface.tearing_active = should_tear;
         surface.fullscreen_fast_path_active = fullscreen_scanout_candidate.is_some();
         let mut frame_flags = TTY_FRAME_FLAGS;
@@ -7905,6 +8087,80 @@ fn render_surface_frame(
             fullscreen_scanout_candidate.is_some(),
             fullscreen_root_buffer_details.as_deref(),
         );
+        let scanout = output_scanout_state(ScanoutFacts {
+            planes: matches!(surface.target, SurfaceTarget::Drm(_)) && surface.cross_gpu.is_none(),
+            config_allows: client_planes_allowed(with_direct_scanout_setting(
+                TTY_FRAME_FLAGS,
+                state.runtime_output_configs.get(output.name().as_str()),
+            )),
+            locked,
+            capture_mirrored,
+            blocked: fullscreen_blocked,
+            covered: fullscreen_overlay_visible
+                .then(|| crate::backend::overlay::has_output(&output.name())),
+            root: fullscreen_root_element_id.as_ref(),
+            root_shm: fullscreen_scanout_candidate
+                .and_then(|window| {
+                    window
+                        .toplevel()
+                        .map(|toplevel| toplevel.wl_surface().clone())
+                        .or_else(|| {
+                            window
+                                .x11_surface()
+                                .and_then(|surface| surface.wl_surface())
+                        })
+                })
+                .and_then(|surface| {
+                    smithay::backend::renderer::utils::with_renderer_surface_state(
+                        &surface,
+                        |state| {
+                            state
+                                .buffer()
+                                .map(|buffer| smithay::wayland::dmabuf::get_dmabuf(buffer).is_err())
+                        },
+                    )
+                    .flatten()
+                })
+                .unwrap_or(false),
+            elements: &elements,
+            result: &result,
+        });
+        let tearing =
+            if !surface.supports_async_flip || !matches!(surface.target, SurfaceTarget::Drm(_)) {
+                crate::ssd::OutputTearingState::NotCapable
+            } else if locked {
+                crate::ssd::OutputTearingState::Locked
+            } else if fullscreen_scanout_candidate.is_none() {
+                match fullscreen_blocked {
+                    Some(crate::ssd::OutputScanoutState::Animation) => {
+                        crate::ssd::OutputTearingState::Animation
+                    }
+                    _ if composition_drawn || fullscreen_overlay_visible => {
+                        crate::ssd::OutputTearingState::Composition
+                    }
+                    _ => crate::ssd::OutputTearingState::NoCandidate,
+                }
+            } else if !tearing_allowed {
+                crate::ssd::OutputTearingState::NotAllowed
+            } else if cursor_visible {
+                crate::ssd::OutputTearingState::CursorVisible
+            } else if surface.tearing == crate::ssd::OutputTearingState::Recovering {
+                // Until a queued async flip goes through; see `note_async_rejection`.
+                crate::ssd::OutputTearingState::Recovering
+            } else {
+                crate::ssd::OutputTearingState::Active
+            };
+        if (scanout, tearing) != (surface.scanout, surface.tearing) {
+            debug!(
+                output = %output.name(),
+                ?scanout,
+                ?tearing,
+                "output scanout or tearing state changed"
+            );
+            surface.scanout = scanout;
+            surface.tearing = tearing;
+            loop_handle.insert_idle(|state| state.sync_runtime_display_state());
+        }
         if direct_scanout_debug_enabled()
             && fullscreen_scanout_candidate.is_some()
             && direct_scanout_debug_log_allowed(output.name().as_str())
@@ -8376,7 +8632,7 @@ fn render_surface_frame(
                         }
                         return Err(Box::new(err));
                     }
-                    if note_vrr_rejection(surface) {
+                    if note_vrr_rejection(surface) | note_async_rejection(surface) {
                         loop_handle.insert_idle(|state| state.sync_runtime_display_state());
                     }
                 }
@@ -19080,6 +19336,23 @@ pub fn sync_output_vrr(state: &mut ShojiWM) {
 }
 
 /// The VRR state of the DRM output `output_name`, `None` for another output.
+/// The scanout and tearing state of `output_name`'s last frame, for the
+/// runtime output snapshot.
+pub fn tty_output_scanout_state(
+    state: &ShojiWM,
+    output_name: &str,
+) -> Option<(
+    crate::ssd::OutputScanoutState,
+    crate::ssd::OutputTearingState,
+)> {
+    state
+        .tty_backends
+        .values()
+        .flat_map(|backend| backend.surfaces.values())
+        .find(|surface| surface.output.name() == output_name)
+        .map(|surface| (surface.scanout, surface.tearing))
+}
+
 pub fn tty_output_vrr_state(
     state: &ShojiWM,
     output_name: &str,
@@ -19092,6 +19365,41 @@ pub fn tty_output_vrr_state(
             matches!(surface.target, SurfaceTarget::Drm(_)) && surface.output.name() == output_name
         })
         .map(|surface| surface.vrr.state())
+}
+
+/// After a queued frame: whether the driver refused it as an async flip, which
+/// smithay then sent as a synced one in the same submit. A tearing output reads
+/// `recovering` from the first refusal until an async flip goes through, so a
+/// driver refusing every one holds it there instead of flipping each frame.
+/// Returns whether the tearing state changed.
+fn note_async_rejection(surface: &mut SurfaceData) -> bool {
+    use crate::ssd::OutputTearingState as Tearing;
+    let SurfaceTarget::Drm(drm_output) = &surface.target else {
+        return false;
+    };
+    let rejection = drm_output
+        .with_compositor(|compositor: &mut GbmDrmCompositor| compositor.take_async_rejection());
+    if !matches!(surface.tearing, Tearing::Active | Tearing::Recovering)
+        || (rejection.is_none() && !surface.tearing_active)
+    {
+        return false;
+    }
+    let tearing = if rejection.is_some() {
+        Tearing::Recovering
+    } else {
+        Tearing::Active
+    };
+    if tearing == surface.tearing {
+        return false;
+    }
+    debug!(
+        output = %surface.output.name(),
+        error = ?rejection,
+        "async page flip {}",
+        if rejection.is_some() { "refused; sent synced" } else { "accepted again" }
+    );
+    surface.tearing = tearing;
+    true
 }
 
 /// After a queued frame: whether the compositor had to send it without VRR,

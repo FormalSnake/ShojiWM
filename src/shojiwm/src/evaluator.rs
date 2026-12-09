@@ -8537,6 +8537,8 @@ COMPOSITOR.window.composition = () => <Box />;
             hdr_supported: false,
             hdmi: None,
             vrr: Default::default(),
+            scanout: Default::default(),
+            tearing: Default::default(),
             position: OutputPositionSnapshot { x: 0, y: 0 },
             scale: 1.0,
             transform: Default::default(),

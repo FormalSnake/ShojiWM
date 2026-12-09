@@ -3844,6 +3844,12 @@ impl ShojiWM {
                     }
                 });
                 let location = output.current_location();
+                // Outputs with no DRM surface behind them never scan out or tear.
+                let (scanout, tearing) = crate::backend::tty::tty_output_scanout_state(self, &name)
+                    .unwrap_or((
+                        crate::ssd::OutputScanoutState::Disabled,
+                        crate::ssd::OutputTearingState::NotCapable,
+                    ));
                 (
                     name.clone(),
                     WaylandOutputSnapshot {
@@ -3878,6 +3884,8 @@ impl ShojiWM {
                                 max_bandwidth_gbps: link.max_bandwidth_gbps(),
                             }),
                         vrr: self.runtime_output_vrr_state(&name),
+                        scanout,
+                        tearing,
                     },
                 )
             })

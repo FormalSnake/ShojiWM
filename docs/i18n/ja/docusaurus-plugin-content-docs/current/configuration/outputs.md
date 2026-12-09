@@ -314,6 +314,18 @@ display['DP-1'] = {directScanout: false};
 場合は、クライアントのバッファの代わりに合成したフレームを非同期にフリップします。
 Rust の config では `RuntimeOutputConfig` の `direct_scanout` フィールドです。
 
+`OutputInfo.scanout` は、出力の直近のフレームで全画面ウィンドウのバッファがプレーンに
+載ったかを示します。載った場合は `"primary"` か `"overlay"`、合成した場合はその理由で、
+`"noCandidate"`（出力全体を覆う全画面ウィンドウがない）、`"layerSurface"`（通知、バー、
+ポップアップが上にある）、`"cursor"`、`"floatingWindow"`、`"effect"`、
+`"colorTransform"`（HDR のエンコード、ICC プロファイル、または変換が必要な内容）、
+`"transform"`（サイズ、スケール、回転が異なる）、`"formatRefused"`（共有メモリのバッファか、どのプレーンも形式を受けない）、`"disabled"`、
+`"animation"`、`"capture"`、`"locked"` のいずれかです。`OutputInfo.tearing` はフレームが
+非同期フリップで出ているかを示し、`"active"`、または `"notCapable"`、`"noCandidate"`、
+`"notAllowed"`（クライアントも `allowTearing` も求めていない）、`"cursorVisible"`、
+`"locked"`、`"composition"`、`"animation"`、ドライバーが非同期フリップを拒み同期で
+出している間の `"recovering"` です。どちらも状態が変わったときだけ更新されます。
+
 ## パネルの電源を切る（DPMS）
 
 `mode: 'disabled'` は出力をデスクトップから外すので、そこにあったウィンドウは別の

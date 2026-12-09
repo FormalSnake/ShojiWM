@@ -45,6 +45,8 @@ fn output(name: &str) -> WaylandOutputSnapshot {
         hdr_supported: false,
         hdmi: None,
         vrr: Default::default(),
+        scanout: Default::default(),
+        tearing: Default::default(),
     }
 }
 

@@ -692,6 +692,8 @@ pub struct WaylandOutputSnapshot {
     /// outputs and for sinks that publish no vendor block.
     pub hdmi: Option<HdmiLinkSnapshot>,
     pub vrr: OutputVrrState,
+    pub scanout: OutputScanoutState,
+    pub tearing: OutputTearingState,
 }
 
 /// What the HDMI sink says its link can carry.
@@ -744,6 +746,84 @@ pub enum OutputVrrState {
     /// Switching VRR on this mode takes a modeset, which the compositor does
     /// not make for it. Left off until the mode or the connector changes.
     NeedsModeset,
+}
+
+/// Where the last frame of an output came from: a client buffer on a plane,
+/// or, when the frame was composited, why. Only DRM outputs scan out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum OutputScanoutState {
+    /// The fullscreen window's buffer is on the primary plane.
+    Primary,
+    /// The fullscreen window's buffer is on an overlay plane, with what is
+    /// over it composited on the primary plane.
+    Overlay,
+    /// No window is committed fullscreen over the whole output.
+    #[default]
+    NoCandidate,
+    /// A layer surface (a toast, a bar, an overlay) or a layer popup is over
+    /// the fullscreen window.
+    LayerSurface,
+    /// The pointer is drawn into the frame instead of on the cursor plane.
+    Cursor,
+    /// Another window, or a popup of the fullscreen one, is over it.
+    FloatingWindow,
+    /// An effect, a clip, a composition node or the compositor's own overlay
+    /// is drawn, or the window is not a bare surface.
+    Effect,
+    /// The output's frames go through a colour transform: the HDR10 encode
+    /// pass or an ICC profile, or the window's content needs converting to
+    /// the output's signal.
+    ColorTransform,
+    /// The buffer does not fill the output untransformed: its size, scale
+    /// or rotation differs from the output's.
+    Transform,
+    /// The plane test refused the buffer's format or modifier, or the
+    /// buffer is no dmabuf.
+    FormatRefused,
+    /// The output's `directScanout` setting is off, or the output has no
+    /// planes of its own (headless, or shown from another GPU).
+    Disabled,
+    /// The window or one closing over it is animating, or its fullscreen
+    /// state is not committed yet.
+    Animation,
+    /// The output is being captured from the composited frame.
+    Capture,
+    /// The session is locked.
+    Locked,
+}
+
+impl OutputScanoutState {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Primary | Self::Overlay)
+    }
+}
+
+/// Whether an output's frames go out as async (tearing) page flips and,
+/// when they do not, why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum OutputTearingState {
+    Active,
+    /// The driver offers no async page flips, or the output is not a DRM one.
+    NotCapable,
+    /// No fullscreen window to tear for; `scanout` says why.
+    #[default]
+    NoCandidate,
+    /// The window neither asks for tearing (`wp_tearing_control`) nor has a
+    /// rule allowing it.
+    NotAllowed,
+    /// The pointer is visible: an async flip may not move the cursor plane.
+    CursorVisible,
+    Locked,
+    /// The output draws a composition of its own (an overview, a dim).
+    Composition,
+    Animation,
+    /// The driver refused the last async flip, and the frame went out as a
+    /// synced one. The next frame tries async again.
+    Recovering,
 }
 
 impl From<smithay::output::Subpixel> for OutputSubpixelSnapshot {

@@ -42,3 +42,20 @@ test("an output reports whether vrr is on and why not", () => {
   assert.equal(outputByName("DP-1")?.vrr, "active");
   assert.equal(outputByName("eDP-1")?.vrr, "needsModeset");
 });
+
+test("an output reports its scanout and tearing state", () => {
+  updateOutputState({
+    "DP-1": {
+      name: "DP-1",
+      position: { x: 0, y: 0 },
+      scale: 1,
+      availableModes: [],
+      scanout: "primary",
+      tearing: "cursorVisible",
+    },
+    "eDP-1": { name: "eDP-1", position: { x: 0, y: 0 }, scale: 1, availableModes: [] },
+  });
+  assert.equal(outputByName("DP-1")?.scanout, "primary");
+  assert.equal(outputByName("DP-1")?.tearing, "cursorVisible");
+  assert.equal(outputByName("eDP-1")?.scanout, undefined);
+});

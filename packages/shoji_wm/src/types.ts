@@ -1471,6 +1471,45 @@ export type OutputVrrState =
   | "rejected"
   | "needsModeset";
 
+/**
+ * Whether a fullscreen window's buffer went onto a plane in an output's last
+ * frame (`"primary"`, `"overlay"`) and, when it did not, why the frame was
+ * composited.
+ * 直近のフレームで全画面ウィンドウのバッファがプレーンに載ったか、載らなかった
+ * 場合は合成した理由。
+ */
+export type OutputScanoutState =
+  | "primary"
+  | "overlay"
+  | "noCandidate"
+  | "layerSurface"
+  | "cursor"
+  | "floatingWindow"
+  | "effect"
+  | "colorTransform"
+  | "transform"
+  | "formatRefused"
+  | "disabled"
+  | "animation"
+  | "capture"
+  | "locked";
+
+/**
+ * Whether an output's frames go out as async (tearing) page flips and, when
+ * they do not, why.
+ * 出力のフレームが非同期（テアリング）フリップで出ているか、そうでなければその理由。
+ */
+export type OutputTearingState =
+  | "active"
+  | "notCapable"
+  | "noCandidate"
+  | "notAllowed"
+  | "cursorVisible"
+  | "locked"
+  | "composition"
+  | "animation"
+  | "recovering";
+
 export interface OutputExtendConfigEntry {
   mode?: "extend";
   /**
@@ -1690,6 +1729,10 @@ export interface OutputStateSnapshot {
   hdmi?: HdmiLinkInfo;
   /** Variable refresh rate on this output. / この出力の可変リフレッシュレート。 */
   vrr?: OutputVrrState;
+  /** Direct scanout in the last frame. / 直近のフレームのダイレクトスキャンアウト。 */
+  scanout?: OutputScanoutState;
+  /** Tearing page flips. / テアリングするページフリップ。 */
+  tearing?: OutputTearingState;
 }
 
 export interface OutputInfo extends OutputStateSnapshot {
