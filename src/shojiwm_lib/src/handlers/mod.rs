@@ -1214,16 +1214,16 @@ impl crate::protocols::color_management::ColorManagementHandler for ShojiWM {
         surface: &WlSurface,
     ) -> crate::color::ImageDescription {
         // What the surface is mostly shown on: the HDR10 signal of an HDR
-        // output, whose target volume tells the client how far past SDR white
-        // it may go, and sRGB everywhere else. A surface not shown yet has no
-        // primary output and gets sRGB; `refresh_preferred_descriptions` tells
-        // the client once that changes.
+        // output, or an `hdr: "auto"` one's sRGB with the display's range as
+        // the target, either telling the client how far past SDR white it may
+        // go, and sRGB everywhere else. A surface not shown yet has no primary
+        // output and gets sRGB; `refresh_preferred_descriptions` tells the
+        // client once that changes.
         let output = smithay::wayland::compositor::with_states(surface, |states| {
             smithay::desktop::utils::surface_primary_scanout_output(surface, states)
         });
         output
             .and_then(|output| self.output_color.get(output.name().as_str()))
-            .filter(|color| matches!(color.mode, crate::color::OutputColorMode::Hdr10 { .. }))
             .map_or(crate::color::ImageDescription::SRGB, |color| {
                 color.description
             })

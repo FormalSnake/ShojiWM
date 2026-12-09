@@ -257,6 +257,9 @@ fn send_supported(manager: &WpColorManagerV1, hdr: bool) {
     manager.supported_tf_named(TransferFunction::Srgb);
     if hdr {
         manager.supported_feature(Feature::SetLuminances);
+        // set_mastering_luminance hangs off this feature; the primaries are
+        // accepted and ignored, the peak is what auto HDR reads.
+        manager.supported_feature(Feature::SetMasteringDisplayPrimaries);
         manager.supported_primaries_named(Primaries::Bt2020);
         manager.supported_tf_named(TransferFunction::St2084Pq);
         manager.supported_tf_named(TransferFunction::ExtLinear);
@@ -340,6 +343,8 @@ struct CreatorParams {
     luminances: Option<Luminances>,
     max_cll: Option<u32>,
     max_fall: Option<u32>,
+    mastering_primaries: bool,
+    mastering_max: Option<f32>,
 }
 
 /// Initialize a description object, mark it ready, and return it.
@@ -532,6 +537,7 @@ where
                         }),
                         max_cll: None,
                         max_fall: None,
+                        mastering_max: None,
                         target_luminance: None,
                     },
                     // The protocol disallows `get_information` on the result.
@@ -866,16 +872,34 @@ where
                 creator.post_error(Error::UnsupportedFeature, "set_primaries is not supported");
             }
             Request::SetMasteringDisplayPrimaries { .. } => {
-                creator.post_error(
-                    Error::UnsupportedFeature,
-                    "set_mastering_display_primaries is not supported",
-                );
+                if !data.hdr {
+                    creator.post_error(
+                        Error::UnsupportedFeature,
+                        "set_mastering_display_primaries is not supported",
+                    );
+                    return;
+                }
+                let mut params = data.params.lock().unwrap();
+                if std::mem::replace(&mut params.mastering_primaries, true) {
+                    creator.post_error(Error::AlreadySet, "mastering primaries already set");
+                }
             }
-            Request::SetMasteringLuminance { .. } => {
-                creator.post_error(
-                    Error::UnsupportedFeature,
-                    "set_mastering_luminance is not supported",
-                );
+            Request::SetMasteringLuminance { min_lum, max_lum } => {
+                if !data.hdr {
+                    creator.post_error(
+                        Error::UnsupportedFeature,
+                        "set_mastering_luminance is not supported",
+                    );
+                    return;
+                }
+                if max_lum as f32 <= min_lum as f32 / 10000.0 {
+                    creator.post_error(Error::InvalidLuminance, "invalid mastering luminance");
+                    return;
+                }
+                let mut params = data.params.lock().unwrap();
+                if params.mastering_max.replace(max_lum as f32).is_some() {
+                    creator.post_error(Error::AlreadySet, "mastering luminance already set");
+                }
             }
             Request::Create { image_description } => {
                 let params = *data.params.lock().unwrap();
@@ -890,6 +914,7 @@ where
                                 luminances: params.luminances,
                                 max_cll: params.max_cll,
                                 max_fall: params.max_fall,
+                                mastering_max: params.mastering_max,
                                 target_luminance: None,
                             },
                             true,

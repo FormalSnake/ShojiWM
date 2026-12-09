@@ -490,3 +490,31 @@ fn duplicate_control_is_rejected_before_surface_commit() {
     assert_eq!(error.object_interface, "wp_color_manager_v1");
     assert_eq!(error.code, wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::Error::SurfaceExists as u32);
 }
+
+/// What auto HDR reads to tell video graded past SDR white from a PQ tag
+/// alone: a client sending its mastering display's peak gets it through.
+#[test]
+fn mastering_luminance_reaches_the_description() {
+    crate::color::set_session_hdr_configured(true);
+    let mut test = TestClient::new();
+    let surface = test.surface();
+    test.sync();
+    let control = test.control(&surface);
+    let creator = test
+        .manager
+        .create_parametric_creator(&test.queue.handle(), ());
+    creator.set_primaries_named(Primaries::Bt2020);
+    creator.set_tf_named(TransferFunction::St2084Pq);
+    creator.set_mastering_display_primaries(
+        35_400_000, 14_600_000, 8_500_000, 39_850_000, 6_550_000, 2_300_000, 15_635_000, 16_450_000,
+    );
+    creator.set_mastering_luminance(50, 1000);
+    let description = creator.create(&test.queue.handle(), ());
+    test.sync();
+    control.set_image_description(&description, RenderIntent::Perceptual);
+    surface.commit();
+    test.sync();
+    let current = test.current(0).expect("the description is set");
+    assert_eq!(current.mastering_max, Some(1000.0));
+    assert!(current.exceeds_sdr());
+}

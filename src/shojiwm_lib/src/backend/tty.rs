@@ -1763,6 +1763,34 @@ fn output_scanout_state(facts: ScanoutFacts<'_>) -> crate::ssd::OutputScanoutSta
     }
 }
 
+/// Whether content in `description` already is `mode`'s HDR10 signal, so the
+/// composite of it alone is a copy and it may go out as it is. That takes
+/// BT.2020 PQ, SDR white where the output puts it (the encode maps the
+/// content's reference white there), a peak the display shows without the
+/// BT.2390 roll-off, and SDR shown in sRGB primaries rather than stretched
+/// over the panel's gamut, which the encode would apply to the content too.
+fn hdr_passthrough_matches(
+    mode: &crate::color::OutputColorMode,
+    description: Option<&crate::color::ImageDescription>,
+) -> bool {
+    let crate::color::OutputColorMode::Hdr10 {
+        max_display_luminance,
+        sdr_white_luminance,
+        sdr_primaries,
+        ..
+    } = *mode
+    else {
+        return false;
+    };
+    description.is_some_and(|description| {
+        description.primaries == crate::color::ColorPrimaries::Bt2020
+            && description.tf == crate::color::TransferCharacteristics::St2084Pq
+            && (description.effective_luminances().reference - sdr_white_luminance).abs() <= 1.0
+            && description.content_peak_nits() <= max_display_luminance
+            && sdr_primaries == crate::color::primaries::SRGB
+    })
+}
+
 /// Per output: the last rejection kind, the last logged detail, and when it
 /// was logged.
 type FullscreenRejectEntry = (Option<&'static str>, String, Instant);
@@ -4167,7 +4195,12 @@ mod window_backdrop_effect_tests {
 
 #[cfg(test)]
 mod auto_hdr_tests {
-    use super::is_hdr_content;
+    use std::{
+        collections::HashMap,
+        time::{Duration, Instant},
+    };
+
+    use super::{AUTO_HDR_HOLD, auto_hdr_hold, is_hdr_content};
     use crate::color::{ColorPrimaries, ImageDescription, TransferCharacteristics};
 
     fn description(tf: TransferCharacteristics) -> ImageDescription {
@@ -4177,22 +4210,115 @@ mod auto_hdr_tests {
             luminances: None,
             max_cll: None,
             max_fall: None,
+            mastering_max: None,
             target_luminance: None,
         }
     }
 
     #[test]
-    fn pq_and_extended_linear_content_count_as_hdr() {
-        assert!(is_hdr_content(Some(&description(
-            TransferCharacteristics::St2084Pq
-        ))));
-        assert!(is_hdr_content(Some(&description(
-            TransferCharacteristics::ExtLinear
-        ))));
-        assert!(!is_hdr_content(Some(&description(
-            TransferCharacteristics::Srgb
-        ))));
+    fn auto_hdr_is_held_through_a_short_drop() {
+        let set = |names: &[&str]| -> std::collections::BTreeSet<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
+        let mut released = HashMap::new();
+        let start = Instant::now();
+        let (wanted, recheck) = auto_hdr_hold(&set(&["HDMI-A-1"]), set(&[]), &mut released, start);
+        assert_eq!(wanted, set(&["HDMI-A-1"]));
+        assert_eq!(recheck, Some(AUTO_HDR_HOLD));
+        let later = start + Duration::from_millis(400);
+        let (wanted, recheck) = auto_hdr_hold(&set(&["HDMI-A-1"]), set(&[]), &mut released, later);
+        assert_eq!(wanted, set(&["HDMI-A-1"]));
+        assert_eq!(recheck, None);
+        let (wanted, _) = auto_hdr_hold(
+            &set(&["HDMI-A-1"]),
+            set(&["HDMI-A-1"]),
+            &mut released,
+            later,
+        );
+        assert_eq!(wanted, set(&["HDMI-A-1"]));
+        assert!(released.is_empty());
+        auto_hdr_hold(&set(&["HDMI-A-1"]), set(&[]), &mut released, later);
+        let (wanted, recheck) = auto_hdr_hold(
+            &set(&["HDMI-A-1"]),
+            set(&[]),
+            &mut released,
+            later + AUTO_HDR_HOLD,
+        );
+        assert_eq!(wanted, set(&[]));
+        assert_eq!(recheck, None);
+        assert!(released.is_empty());
+    }
+
+    #[test]
+    fn content_counts_as_hdr_once_it_claims_levels_past_reference_white() {
+        use crate::color::Luminances;
+        let pq = description(TransferCharacteristics::St2084Pq);
+        // A bare PQ tag is what a browser sends for its whole window.
+        assert!(!is_hdr_content(Some(&pq)));
+        assert!(is_hdr_content(Some(&ImageDescription {
+            max_cll: Some(1000),
+            ..pq
+        })));
+        assert!(is_hdr_content(Some(&ImageDescription {
+            mastering_max: Some(1000.0),
+            ..pq
+        })));
+        // MaxCLL 0 is CTA-861's "unknown", and a peak at reference white is SDR.
+        assert!(!is_hdr_content(Some(&ImageDescription {
+            max_cll: Some(0),
+            ..pq
+        })));
+        assert!(!is_hdr_content(Some(&ImageDescription {
+            max_cll: Some(203),
+            ..pq
+        })));
+        let scrgb = ImageDescription {
+            luminances: Some(Luminances {
+                min: 0.0,
+                max: 10000.0,
+                reference: 203.0,
+            }),
+            ..description(TransferCharacteristics::ExtLinear)
+        };
+        assert!(is_hdr_content(Some(&scrgb)));
+        assert!(!is_hdr_content(Some(&ImageDescription {
+            max_cll: Some(1000),
+            ..description(TransferCharacteristics::Srgb)
+        })));
         assert!(!is_hdr_content(None));
+    }
+
+    #[test]
+    fn only_the_outputs_own_signal_passes_through() {
+        use super::hdr_passthrough_matches;
+        use crate::color::{OutputColorMode, primaries};
+        let hdr10 = |sdr_white_luminance| OutputColorMode::Hdr10 {
+            max_display_luminance: 455.0,
+            min_display_luminance: 0.005,
+            sdr_white_luminance,
+            sdr_primaries: primaries::SRGB,
+        };
+        let mode = hdr10(203.0);
+        let pq = ImageDescription {
+            max_cll: Some(400),
+            ..description(TransferCharacteristics::St2084Pq)
+        };
+        assert!(hdr_passthrough_matches(&mode, Some(&pq)));
+        // Past the display's peak the composite rolls it off.
+        assert!(!hdr_passthrough_matches(
+            &mode,
+            Some(&ImageDescription {
+                max_cll: Some(1000),
+                ..pq
+            })
+        ));
+        assert!(!hdr_passthrough_matches(&hdr10(300.0), Some(&pq)));
+        assert!(!hdr_passthrough_matches(
+            &mode,
+            Some(&description(TransferCharacteristics::ExtLinear))
+        ));
+        assert!(!hdr_passthrough_matches(&OutputColorMode::Sdr, Some(&pq)));
+        assert!(!hdr_passthrough_matches(&mode, None));
     }
 }
 
@@ -6742,6 +6868,7 @@ fn render_surface_frame(
         .then(|| state.output_icc.get(output.name().as_str()).cloned())
         .flatten();
     let output_encoded = output_is_hdr || output_icc.is_some();
+    let output_icc_encoded = output_icc.is_some();
     let intermediate_fp16 = output_icc.is_some() && hdr_render_supports_fp16(state, node);
     // Color-managed surfaces built for this output are converted for it: past
     // SDR white up to the display's peak on HDR10, clamped to SDR otherwise.
@@ -7132,7 +7259,8 @@ fn render_surface_frame(
         // encode pass) would reach the screen as raw signal values: measured
         // 9/9/2026 on a 4K HDR remux, shadows came out 2.4x too bright and a
         // frame graded to 133 cd/m2 emerged at 46. Such a window keeps the
-        // composited path.
+        // composited path, unless its buffer already is the output's HDR10
+        // signal (`hdr_passthrough`), which then goes out as it is.
         let composition_drawn = !composition_plan.has_default_windows();
         let fullscreen_candidate = if composition_drawn {
             Err(crate::ssd::OutputScanoutState::Effect)
@@ -7155,8 +7283,11 @@ fn render_surface_frame(
         let candidate_description = candidate_surface
             .as_ref()
             .and_then(crate::protocols::color_management::surface_image_description);
+        let hdr_passthrough = output_color_mode
+            .is_some_and(|mode| hdr_passthrough_matches(&mode, candidate_description.as_ref()));
         let fullscreen_blocked = match &fullscreen_candidate {
             Err(reason) => Some(*reason),
+            Ok(_) if hdr_passthrough => None,
             Ok(_)
                 if output_encoded
                     || crate::backend::clipped_surface::needs_color_conversion(
@@ -7683,48 +7814,72 @@ fn render_surface_frame(
                 } else {
                     None
                 };
+            // A fullscreen window whose buffer already is this signal, alone
+            // on the output: the composite would copy it, so it goes out as it
+            // is and may take the primary plane. A cursor goes along only
+            // encoded already.
+            let passthrough = hdr_passthrough
+                && fullscreen_window.is_some()
+                && !fullscreen_overlay_visible
+                && elements.iter().all(|element| match element {
+                    TtyRenderElements::Window(_)
+                    | TtyRenderElements::PolicyWindow(_)
+                    | TtyRenderElements::Damage(_) => true,
+                    TtyRenderElements::Cursor(_) => hdr_cursor_elements.is_some(),
+                    _ => false,
+                });
             if hdr_cursor_elements.is_some() {
                 elements.retain(|element| !matches!(element, TtyRenderElements::Cursor(_)));
             }
-            let mut pipeline = state.hdr_pipelines.remove(&output_name);
-            // The scene's renderer, i.e. the render GPU's for a cross-GPU output:
-            // the element textures live there.
-            match crate::backend::hdr_pipeline::render_hdr_pipeline(
-                &mut *renderer,
-                &mut pipeline,
-                &output,
-                &elements,
-                state.clear_color,
-                encoding,
-                intermediate_format,
-            ) {
-                Ok(Some((encode_element, stage1_states))) => {
-                    elements = hdr_cursor_elements
-                        .into_iter()
-                        .flatten()
-                        .map(TtyRenderElements::HdrCursor)
-                        .collect();
-                    hdr_hardware_cursor = !elements.is_empty();
-                    elements.push(TtyRenderElements::HdrEncode(encode_element));
-                    hdr_encode_active = true;
-                    // Stage 1 saw the real element list; the DRM pass will not.
-                    // Keep its states so the client surfaces below still count
-                    // as presented on this output.
-                    hdr_stage1_states = Some(stage1_states);
+            if passthrough {
+                let cursors = hdr_cursor_elements
+                    .into_iter()
+                    .flatten()
+                    .map(TtyRenderElements::HdrCursor)
+                    .collect::<Vec<_>>();
+                hdr_hardware_cursor = !cursors.is_empty();
+                elements.splice(0..0, cursors);
+            } else {
+                let mut pipeline = state.hdr_pipelines.remove(&output_name);
+                // The scene's renderer, i.e. the render GPU's for a cross-GPU output:
+                // the element textures live there.
+                match crate::backend::hdr_pipeline::render_hdr_pipeline(
+                    &mut *renderer,
+                    &mut pipeline,
+                    &output,
+                    &elements,
+                    state.clear_color,
+                    encoding,
+                    intermediate_format,
+                ) {
+                    Ok(Some((encode_element, stage1_states))) => {
+                        elements = hdr_cursor_elements
+                            .into_iter()
+                            .flatten()
+                            .map(TtyRenderElements::HdrCursor)
+                            .collect();
+                        hdr_hardware_cursor = !elements.is_empty();
+                        elements.push(TtyRenderElements::HdrEncode(encode_element));
+                        hdr_encode_active = true;
+                        // Stage 1 saw the real element list; the DRM pass will not.
+                        // Keep its states so the client surfaces below still count
+                        // as presented on this output.
+                        hdr_stage1_states = Some(stage1_states);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        // Fall through with the raw element list: the frame shows
+                        // unconverted colors but stays visible.
+                        warn!(
+                            output = %output_name,
+                            ?err,
+                            "output encode pipeline failed; rendering unencoded frame"
+                        );
+                    }
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    // Fall through with the raw element list: the frame shows
-                    // unconverted colors but stays visible.
-                    warn!(
-                        output = %output_name,
-                        ?err,
-                        "output encode pipeline failed; rendering unencoded frame"
-                    );
+                if let Some(pipeline) = pipeline {
+                    state.hdr_pipelines.insert(output_name, pipeline);
                 }
-            }
-            if let Some(pipeline) = pipeline {
-                state.hdr_pipelines.insert(output_name, pipeline);
             }
         } else {
             state.hdr_pipelines.remove(output.name().as_str());
@@ -7803,7 +7958,10 @@ fn render_surface_frame(
             frame_flags,
             state.runtime_output_configs.get(output.name().as_str()),
         );
-        let client_planes = !hdr_encode_active && client_planes_allowed(frame_flags);
+        // Not `hdr_encode_active`: what clients allocate for may not change
+        // with the content, or every auto HDR switch and passthrough frame
+        // would reallocate their buffers.
+        let client_planes = !output_icc_encoded && client_planes_allowed(frame_flags);
         if fullscreen_overlay_visible {
             frame_flags = frame_flags.difference(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY);
         }
@@ -14808,7 +14966,14 @@ fn connector_connected(
                 None
             }
         };
-        crate::color::OutputColorState::new(color_mode, edid_hdr, hdmi_link, hdr_metadata_blob)
+        let auto_hdr = auto_hdr_mode(state, node, &output_name, edid_hdr.as_ref());
+        crate::color::OutputColorState::new(
+            color_mode,
+            edid_hdr,
+            hdmi_link,
+            hdr_metadata_blob,
+            auto_hdr,
+        )
     };
     info!(
         output = %output_name,
@@ -15525,15 +15690,37 @@ fn output_hdr_requested(state: &crate::state::ShojiWM, output_name: &str) -> boo
     configured || crate::color::hdr_output_requested_via_env(output_name)
 }
 
-/// Content a client marked as HDR: PQ, or scRGB (extended linear, which goes past SDR white).
+/// Content that goes past SDR white: see [`crate::color::ImageDescription::exceeds_sdr`].
 fn is_hdr_content(description: Option<&crate::color::ImageDescription>) -> bool {
-    description.is_some_and(|description| {
-        matches!(
-            description.tf,
-            crate::color::TransferCharacteristics::St2084Pq
-                | crate::color::TransferCharacteristics::ExtLinear
-        )
-    })
+    description.is_some_and(crate::color::ImageDescription::exceeds_sdr)
+}
+
+/// The HDR10 mode an `hdr: "auto"` output switches to when content asks for it,
+/// or `None` when it never can (not auto, no PQ in the EDID, no fp16 targets).
+fn auto_hdr_mode(
+    state: &crate::state::ShojiWM,
+    node: DrmNode,
+    output_name: &str,
+    edid_hdr: Option<&crate::color::drm_metadata::EdidHdrMetadata>,
+) -> Option<crate::color::OutputColorMode> {
+    let auto = state
+        .runtime_output_configs
+        .get(output_name)
+        .and_then(|config| config.hdr.as_ref())
+        .is_some_and(|hdr| hdr.mode() == crate::config::RuntimeHdrMode::Auto);
+    if !auto || !edid_hdr.is_some_and(|edid| edid.supports_pq) {
+        return None;
+    }
+    if !hdr_render_supports_fp16(state, node) {
+        return None;
+    }
+    Some(crate::color::resolve_output_mode(
+        output_name,
+        true,
+        edid_hdr,
+        output_hdr_luminance_override(state, output_name),
+    ))
+    .filter(|mode| matches!(mode, crate::color::OutputColorMode::Hdr10 { .. }))
 }
 
 /// The image description of the topmost window on `output` when that window is committed
@@ -15594,11 +15781,29 @@ fn refresh_auto_hdr_outputs(state: &mut crate::state::ShojiWM) {
     if auto_outputs.is_empty() && state.auto_hdr_outputs.is_empty() {
         return;
     }
-    let wanted: std::collections::BTreeSet<String> = auto_outputs
+    let showing: std::collections::BTreeSet<String> = auto_outputs
         .iter()
         .filter(|output| is_hdr_content(fullscreen_content_description(state, output).as_ref()))
         .map(|output| output.name())
         .collect();
+    let (wanted, recheck) = auto_hdr_hold(
+        &state.auto_hdr_outputs,
+        showing,
+        &mut state.auto_hdr_released,
+        Instant::now(),
+    );
+    if let Some(delay) = recheck {
+        let inserted =
+            state
+                .loop_handle
+                .insert_source(Timer::from_duration(delay), |_, _, state| {
+                    refresh_auto_hdr_outputs(state);
+                    TimeoutAction::Drop
+                });
+        if let Err(error) = inserted {
+            warn!(?error, "could not schedule the auto HDR release");
+        }
+    }
     if wanted == state.auto_hdr_outputs {
         return;
     }
@@ -15611,6 +15816,43 @@ fn refresh_auto_hdr_outputs(state: &mut crate::state::ShojiWM) {
     }
     state.auto_hdr_outputs = wanted;
     refresh_tty_output_color_modes(state);
+}
+
+/// How long an `hdr: "auto"` output stays HDR after its fullscreen content
+/// stops claiming HDR levels. Switching the signal makes a client that follows
+/// the preferred description (mpv) re-tag its surface, and for a few hundred
+/// milliseconds that surface reads as SDR; without the hold the output
+/// switched back and forth, a modeset blank each way.
+const AUTO_HDR_HOLD: Duration = Duration::from_millis(1500);
+
+/// The outputs to keep in HDR given those `showing` HDR content now, and when
+/// to look again for one still held.
+fn auto_hdr_hold(
+    current: &std::collections::BTreeSet<String>,
+    showing: std::collections::BTreeSet<String>,
+    released: &mut HashMap<String, Instant>,
+    now: Instant,
+) -> (std::collections::BTreeSet<String>, Option<Duration>) {
+    released.retain(|output, _| current.contains(output) && !showing.contains(output));
+    let mut wanted = showing;
+    let mut recheck: Option<Duration> = None;
+    for output in current {
+        if wanted.contains(output) {
+            continue;
+        }
+        let first = released.contains_key(output);
+        let since = *released.entry(output.clone()).or_insert(now);
+        let left = AUTO_HDR_HOLD.saturating_sub(now.duration_since(since));
+        if left.is_zero() {
+            released.remove(output);
+            continue;
+        }
+        wanted.insert(output.clone());
+        if !first {
+            recheck = Some(recheck.map_or(left, |earlier| earlier.min(left)));
+        }
+    }
+    (wanted, recheck)
 }
 
 pub fn refresh_tty_output_color_modes(state: &mut crate::state::ShojiWM) {
@@ -15646,22 +15888,22 @@ pub fn refresh_tty_output_color_modes(state: &mut crate::state::ShojiWM) {
             } else {
                 crate::color::OutputColorMode::Sdr
             };
-            if desired_mode == current.mode {
-                continue;
-            }
+            let auto_hdr = auto_hdr_mode(state, node, &output_name, current.edid_hdr.as_ref());
             if desired_mode.same_signal(&current.mode) {
-                // SDR white alone moved (the backlight, or `hdr.sdrLuminance`):
-                // only the encode changes; the connector keeps its state.
-                changed_outputs.push(output_name.clone());
-                state.output_color.insert(
-                    output_name,
-                    crate::color::OutputColorState::new(
-                        desired_mode,
-                        current.edid_hdr,
-                        current.hdmi_link,
-                        current.hdr_metadata_blob,
-                    ),
+                // SDR white alone moved (the backlight, or `hdr.sdrLuminance`),
+                // or what `"auto"` would switch to: only the encode and the
+                // description change; the connector keeps its state.
+                let desired = crate::color::OutputColorState::new(
+                    desired_mode,
+                    current.edid_hdr,
+                    current.hdmi_link,
+                    current.hdr_metadata_blob,
+                    auto_hdr,
                 );
+                if desired != current {
+                    changed_outputs.push(output_name.clone());
+                    state.output_color.insert(output_name, desired);
+                }
                 continue;
             }
 
@@ -15712,6 +15954,7 @@ pub fn refresh_tty_output_color_modes(state: &mut crate::state::ShojiWM) {
                     current.edid_hdr,
                     current.hdmi_link,
                     hdr_metadata_blob,
+                    auto_hdr,
                 ),
             );
         }

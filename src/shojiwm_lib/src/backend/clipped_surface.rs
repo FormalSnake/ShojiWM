@@ -1641,6 +1641,7 @@ mod tests {
             luminances: None,
             max_cll: None,
             max_fall: None,
+            mastering_max: None,
             target_luminance: None,
         };
         let expected = to_gl_mat3(&chromaticity_conversion_matrix(BT2020, SRGB));

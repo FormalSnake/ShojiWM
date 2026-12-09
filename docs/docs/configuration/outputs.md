@@ -227,14 +227,26 @@ How it looks:
 
 `hdr: "auto"` (or `hdr: { enabled: "auto", ... }`) keeps the output SDR and
 switches it to HDR only while a fullscreen window that covers the whole output
-shows HDR content, that is a surface tagged PQ or extended linear through the
-color-management protocol (mpv, Chrome, games through Vulkan). It switches back
-when the window leaves fullscreen, closes, or goes back to SDR content. The
-same EDID check applies, and each switch may cost a modeset, so expect a short
-blank on some displays. Clients are offered HDR color spaces as soon as an
-output has `hdr` set, `"auto"` included, so a client can start HDR content
-before the switch; until the output switches, that content is converted to
-SDR.
+shows content past SDR white: a surface tagged PQ or extended linear through the
+color-management protocol (mpv, games through Vulkan, gamescope) that also says
+how bright it gets, with a MaxCLL, a mastering peak or luminances above its
+reference white. A surface tagged PQ with none of them, which is how a browser
+hands over its whole window, does not switch the output. It switches back when
+the window leaves fullscreen, closes, or goes back to SDR content for 1.5
+seconds, which rides out a client re-tagging its surface after the switch. The same EDID
+check applies, and each switch may cost a modeset, so expect a short blank on
+some displays.
+
+Clients are offered HDR color spaces as soon as an output has `hdr` set,
+`"auto"` included. While an `"auto"` output is SDR, its preferred description
+stays sRGB but carries SDR white where HDR mode would put it and the display's
+own peak as the target luminance, so a client can see HDR is there and start HDR
+content before the switch. Until the output switches, that content is converted
+to SDR, highlights rolled off rather than clipped. Once it is HDR, a fullscreen
+window whose buffer is BT.2020 PQ at the output's SDR white and within the
+display's peak goes out as it is, and can be scanned out directly, when
+`hdr.sdrGamut` is `"srgb"`: under `"native"` the encode stretches tagged content
+over the panel's gamut too, so passing it through would change its colors.
 
 ```ts
 display['DP-1'] = { hdr: 'auto' };

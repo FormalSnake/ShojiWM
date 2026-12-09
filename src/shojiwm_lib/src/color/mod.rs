@@ -67,6 +67,9 @@ pub struct ImageDescription {
     pub max_cll: Option<u32>,
     /// Maximum frame-average light level (cd/m²), if the client provided one.
     pub max_fall: Option<u32>,
+    /// Peak luminance of the display the content was mastered on (cd/m²),
+    /// from `set_mastering_luminance`.
+    pub mastering_max: Option<f32>,
     /// The target color volume's luminance range (cd/m²): what the display
     /// can actually show. Only output descriptions carry one. Clients derive
     /// their HDR headroom from it — Chromium takes `max / reference`, and
@@ -88,6 +91,7 @@ impl ImageDescription {
         luminances: None,
         max_cll: None,
         max_fall: None,
+        mastering_max: None,
         target_luminance: None,
     };
 
@@ -108,7 +112,28 @@ impl ImageDescription {
         self.max_cll
             .map(|cll| cll as f32)
             .filter(|&nits| nits > luminances.min)
+            .or(self.mastering_max.filter(|&nits| nits > luminances.min))
             .unwrap_or(luminances.max)
+    }
+
+    /// Whether the content says it goes past its own reference white: PQ or
+    /// scRGB with a MaxCLL, a mastering peak or luminances the client set
+    /// above it. A tag with none of them is no claim about the levels: a
+    /// browser hands over its whole window as PQ at SDR levels.
+    pub fn exceeds_sdr(&self) -> bool {
+        if !matches!(
+            self.tf,
+            TransferCharacteristics::St2084Pq | TransferCharacteristics::ExtLinear
+        ) {
+            return false;
+        }
+        let luminances = self.effective_luminances();
+        self.max_cll
+            .map(|cll| cll as f32)
+            .filter(|&nits| nits > luminances.min)
+            .or(self.mastering_max.filter(|&nits| nits > luminances.min))
+            .or(self.luminances.map(|luminances| luminances.max))
+            .is_some_and(|peak| peak > luminances.reference)
     }
 }
 
@@ -283,15 +308,42 @@ impl OutputColorState {
         edid_hdr: Option<EdidHdrMetadata>,
         hdmi_link: Option<drm_metadata::HdmiLinkCapability>,
         hdr_metadata_blob: Option<u64>,
+        auto_hdr: Option<OutputColorMode>,
     ) -> Self {
-        let description = match mode {
-            OutputColorMode::Sdr => ImageDescription::SRGB,
-            OutputColorMode::Hdr10 {
-                max_display_luminance,
-                min_display_luminance,
-                sdr_white_luminance,
-                ..
-            } => ImageDescription {
+        let description = match (mode, auto_hdr) {
+            // `hdr: "auto"` on an HDR display driven SDR: SDR white where HDR
+            // mode would put it, and the display's own range as the target, so
+            // a client can see HDR is available and ask for it with content.
+            (
+                OutputColorMode::Sdr,
+                Some(OutputColorMode::Hdr10 {
+                    max_display_luminance,
+                    min_display_luminance,
+                    sdr_white_luminance,
+                    ..
+                }),
+            ) => ImageDescription {
+                luminances: Some(Luminances {
+                    min: min_display_luminance,
+                    max: sdr_white_luminance,
+                    reference: sdr_white_luminance,
+                }),
+                target_luminance: Some(TargetLuminance {
+                    min: min_display_luminance,
+                    max: max_display_luminance,
+                }),
+                ..ImageDescription::SRGB
+            },
+            (OutputColorMode::Sdr, _) => ImageDescription::SRGB,
+            (
+                OutputColorMode::Hdr10 {
+                    max_display_luminance,
+                    min_display_luminance,
+                    sdr_white_luminance,
+                    ..
+                },
+                _,
+            ) => ImageDescription {
                 primaries: ColorPrimaries::Bt2020,
                 tf: TransferCharacteristics::St2084Pq,
                 // PQ is absolute: its range is fixed at min + 10000 cd/m².
@@ -303,6 +355,7 @@ impl OutputColorState {
                 }),
                 max_cll: None,
                 max_fall: None,
+                mastering_max: None,
                 // What the display shows; peak / reference is the headroom.
                 target_luminance: Some(TargetLuminance {
                     min: min_display_luminance,
@@ -519,6 +572,7 @@ mod tests {
             luminances: None,
             max_cll,
             max_fall: None,
+            mastering_max: None,
             target_luminance: None,
         }
     }
@@ -537,6 +591,52 @@ mod tests {
     #[test]
     fn real_max_cll_is_the_content_peak() {
         assert_eq!(pq_with_max_cll(Some(1000)).content_peak_nits(), 1000.0);
+    }
+
+    #[test]
+    fn mastering_peak_stands_in_for_a_missing_max_cll() {
+        let mastered = ImageDescription {
+            mastering_max: Some(1000.0),
+            ..pq_with_max_cll(None)
+        };
+        assert_eq!(mastered.content_peak_nits(), 1000.0);
+        let both = ImageDescription {
+            max_cll: Some(600),
+            ..mastered
+        };
+        assert_eq!(both.content_peak_nits(), 600.0);
+    }
+
+    /// An `hdr: "auto"` output driven SDR tells clients where SDR white is
+    /// and how far the display goes past it, and stays sRGB.
+    #[test]
+    fn auto_output_in_sdr_advertises_the_displays_range() {
+        let hdr = resolve_output_mode(
+            "HDMI-A-1",
+            true,
+            Some(&oled_edid()),
+            HdrLuminanceOverride::default(),
+        );
+        let OutputColorMode::Hdr10 {
+            sdr_white_luminance,
+            ..
+        } = hdr
+        else {
+            panic!("should drive HDR10");
+        };
+        let auto = OutputColorState::new(OutputColorMode::Sdr, None, None, None, Some(hdr));
+        assert_eq!(auto.description.tf, TransferCharacteristics::Srgb);
+        assert_eq!(auto.description.primaries, ColorPrimaries::Srgb);
+        assert_eq!(
+            auto.description.luminances.map(|l| l.reference),
+            Some(sdr_white_luminance)
+        );
+        assert_eq!(
+            auto.description.target_luminance.map(|t| t.max),
+            Some(616.0)
+        );
+        let plain = OutputColorState::new(OutputColorMode::Sdr, None, None, None, None);
+        assert_eq!(plain.description, ImageDescription::SRGB);
     }
 
     fn oled_edid() -> EdidHdrMetadata {

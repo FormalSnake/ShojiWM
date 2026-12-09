@@ -333,6 +333,8 @@ pub struct ShojiWM {
     pub pending_lock_confirmation: Option<smithay::wayland::session_lock::SessionLocker>,
     /// Outputs with `hdr: "auto"` that currently show fullscreen HDR content.
     pub auto_hdr_outputs: std::collections::BTreeSet<String>,
+    /// When each of those last stopped showing it, while it is held in HDR.
+    pub auto_hdr_released: std::collections::HashMap<String, std::time::Instant>,
     /// What every output is cleared to under the scene.
     pub clear_color: [f32; 4],
     /// The lock object holding the current lock. While it is alive no other
@@ -2052,6 +2054,7 @@ impl ShojiWM {
             session_lock_generation: 0,
             pending_lock_confirmation: None,
             auto_hdr_outputs: Default::default(),
+            auto_hdr_released: Default::default(),
             clear_color: DEFAULT_CLEAR_COLOR,
             session_locker: None,
             initial_config_enabled: false,
