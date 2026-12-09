@@ -237,6 +237,8 @@ pub struct StableShaderEffectElement {
 pub struct StableBackdropFramebufferElement {
     shader: CompiledEffect,
     program: GlesTexProgram,
+    /// `program` with the blur's last upsample in it, for a result that left it out.
+    upsample_program: GlesTexProgram,
     id: Id,
     commit_counter: CommitCounter,
     area: Rectangle<i32, Logical>,
@@ -1212,7 +1214,10 @@ struct BackdropFramebufferCache {
     /// `framebuffer` in untransformed element orientation.
     transformed_scratch: Option<GlesTexture>,
     rendered: Option<GlesTexture>,
+    /// `sample_src` is in the coordinates of the capture, which `rendered` is not when this is
+    /// set.
     sample_src: Option<Rectangle<f64, Buffer>>,
+    upsample: Option<DeferredUpsample>,
 }
 
 /// Per-element render targets for a compiled effect pipeline. Slots are
@@ -1225,7 +1230,7 @@ struct EffectPipelineCache {
     /// Incremented by `begin_frame`; a target is in use for the current pipeline run when its
     /// `last_used_run` equals this.
     run: u64,
-    blur_pyramids: Vec<Vec<GlesTexture>>,
+    blur_pyramids: Vec<Vec<Option<GlesTexture>>>,
     next_blur_pyramid: usize,
     states: HashMap<String, EffectStateSlot>,
     target_format: Option<Fourcc>,
@@ -1250,6 +1255,7 @@ struct LastBackdrop {
     dst_size: Size<i32, Physical>,
     texture: GlesTexture,
     sample_src: Option<Rectangle<f64, Buffer>>,
+    upsample: Option<DeferredUpsample>,
 }
 
 impl EffectInstancePipelineCache {
@@ -1301,7 +1307,7 @@ impl EffectPipelineCache {
             .targets
             .iter()
             .map(|target| texture_bytes(&target.texture));
-        let pyramids = self.blur_pyramids.iter().flatten().map(texture_bytes);
+        let pyramids = self.blur_pyramids.iter().flatten().flatten().map(texture_bytes);
         let states = self
             .states
             .values()
@@ -1425,7 +1431,7 @@ impl EffectPipelineCache {
         Ok(())
     }
 
-    fn blur_pyramid(&mut self) -> &mut Vec<GlesTexture> {
+    fn blur_pyramid(&mut self) -> &mut Vec<Option<GlesTexture>> {
         let index = self.next_blur_pyramid;
         self.next_blur_pyramid += 1;
         if index == self.blur_pyramids.len() {
@@ -1775,6 +1781,10 @@ struct DisplayTextureProgram(GlesTexProgram);
 #[derive(Debug)]
 struct DisplayTextureProgramPreserveAlpha(GlesTexProgram);
 #[derive(Debug)]
+struct UpsamplingDisplayProgram(GlesTexProgram);
+#[derive(Debug)]
+struct UpsamplingDisplayProgramPreserveAlpha(GlesTexProgram);
+#[derive(Debug)]
 struct NoiseSaltProgram(GlesTexProgram);
 #[derive(Debug)]
 struct DirectionalBlurProgram(GlesTexProgram);
@@ -2071,15 +2081,20 @@ impl ShaderEffectElementState {
         // `alpha: "preserve"` (e.g. popup blur masks) must keep the
         // pipeline's alpha; forcing it opaque would turn masked-out regions
         // into opaque black.
-        let program = match spec.shader.alpha {
-            crate::ssd::EffectAlphaMode::Preserve => {
-                compile_display_texture_program_preserve_alpha(renderer)?
-            }
-            crate::ssd::EffectAlphaMode::Opaque => compile_display_texture_program(renderer)?,
+        let (program, upsample_program) = match spec.shader.alpha {
+            crate::ssd::EffectAlphaMode::Preserve => (
+                compile_display_texture_program_preserve_alpha(renderer)?,
+                compile_upsampling_display_program(renderer, true)?,
+            ),
+            crate::ssd::EffectAlphaMode::Opaque => (
+                compile_display_texture_program(renderer)?,
+                compile_upsampling_display_program(renderer, false)?,
+            ),
         };
         Ok(StableBackdropFramebufferElement {
             shader: spec.shader,
             program,
+            upsample_program,
             id: self.id.clone(),
             commit_counter: self.commit_counter,
             area: spec.rect,
@@ -2232,16 +2247,17 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
         let Some(texture) = inner.rendered.as_ref().or(inner.framebuffer.as_ref()) else {
             return Ok(());
         };
+        let upsample = inner.upsample.filter(|_| inner.rendered.is_some());
+        let full_size = upsample.map_or_else(|| texture.size(), |upsample| upsample.size);
         let sample_src = inner
             .sample_src
-            .unwrap_or_else(|| Rectangle::from_size(texture.size().to_f64()));
+            .unwrap_or_else(|| Rectangle::from_size(full_size.to_f64()));
 
         let clip_rect = self
             .clip_rect
             .map(|clip| [clip.x, clip.y, clip.width, clip.height])
             .unwrap_or([0.0, 0.0, 0.0, 0.0]);
         let radius = self.clip_radius.max(0.0);
-        let full_size = texture.size();
         let uv_offset = [
             sample_src.loc.x as f32 / full_size.w.max(1) as f32,
             sample_src.loc.y as f32 / full_size.h.max(1) as f32,
@@ -2335,16 +2351,15 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
         let timing =
             begin_gpu_timing_frame_span(frame, "backdrop-display-draw", (dst.size.w, dst.size.h));
         let result = if self.framebuffer_regions.is_empty() {
-            frame.render_texture_from_to(
+            self.render_backdrop(
+                frame,
                 texture,
+                upsample,
                 sample_src,
                 dst,
                 damage,
                 opaque_regions,
-                Transform::Normal,
-                self.alpha,
-                Some(&self.program),
-                &[
+                vec![
                     Uniform::new("uv_offset", uv_offset),
                     Uniform::new("uv_scale", uv_scale),
                     Uniform::new(
@@ -2365,7 +2380,16 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
                 ],
             )
         } else {
-            self.draw_framebuffer_regions(frame, texture, sample_src, dst, damage, opaque_regions)
+            self.draw_framebuffer_regions(
+                frame,
+                texture,
+                upsample,
+                full_size,
+                sample_src,
+                dst,
+                damage,
+                opaque_regions,
+            )
         };
         end_gpu_timing_frame_span(frame, timing);
         result
@@ -2449,6 +2473,7 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
                 }) {
                     inner.rendered = Some(last.texture.clone());
                     inner.sample_src = last.sample_src;
+                    inner.upsample = last.upsample;
                     return Ok(());
                 }
             }
@@ -2464,6 +2489,7 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
             }
             inner.rendered = None;
             inner.sample_src = Some(sample_src);
+            inner.upsample = None;
         }
 
         let framebuffer_texture = inner
@@ -2635,9 +2661,11 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
                 BackdropFinishMode::DeferToDisplay,
             )
         };
+        let upsample = DEFERRED_UPSAMPLE.with(|slot| slot.take());
         match result {
             Ok(texture) => {
-                inner.sample_src = if texture.size() == size {
+                inner.upsample = upsample;
+                inner.sample_src = if texture.size() == size || inner.upsample.is_some() {
                     sample_src
                 } else {
                     Some(Rectangle::from_size(texture.size().to_f64()))
@@ -2649,6 +2677,7 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
                     dst_size: dst.size,
                     texture: texture.clone(),
                     sample_src: inner.sample_src,
+                    upsample: inner.upsample,
                 });
                 inner.rendered = Some(texture);
             }
@@ -2669,10 +2698,55 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
 }
 
 impl StableBackdropFramebufferElement {
+    /// Draws `src`, in the capture's coordinates, of the pipeline's result, finishing the blur
+    /// on the way when the result left its last upsample out.
+    #[allow(clippy::too_many_arguments)]
+    fn render_backdrop(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        texture: &GlesTexture,
+        upsample: Option<DeferredUpsample>,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        mut uniforms: Vec<Uniform<'static>>,
+    ) -> Result<(), GlesError> {
+        let (program, src) = match upsample {
+            None => (&self.program, src),
+            Some(upsample) => {
+                let level = texture.size();
+                let x = f64::from(level.w) / f64::from(upsample.size.w.max(1));
+                let y = f64::from(level.h) / f64::from(upsample.size.h.max(1));
+                uniforms.push(Uniform::new("upsample_half_pixel", upsample.half_pixel));
+                uniforms.push(Uniform::new("upsample_offset", upsample.offset));
+                let src = Rectangle::new(
+                    Point::from((src.loc.x * x, src.loc.y * y)),
+                    (src.size.w * x, src.size.h * y).into(),
+                );
+                (&self.upsample_program, src)
+            }
+        };
+        frame.render_texture_from_to(
+            texture,
+            src,
+            dst,
+            damage,
+            opaque_regions,
+            Transform::Normal,
+            self.alpha,
+            Some(program),
+            &uniforms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_framebuffer_regions(
         &self,
         frame: &mut GlesFrame<'_, '_>,
         texture: &GlesTexture,
+        upsample: Option<DeferredUpsample>,
+        full_size: Size<i32, Buffer>,
         sample_src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
@@ -2703,7 +2777,6 @@ impl StableBackdropFramebufferElement {
                 })
                 .unwrap_or([0.0, 0.0, 0.0, 0.0]);
             let radius = self.clip_radius.max(0.0);
-            let full_size = texture.size();
             let uv_offset = [
                 src.loc.x as f32 / full_size.w.max(1) as f32,
                 src.loc.y as f32 / full_size.h.max(1) as f32,
@@ -2712,16 +2785,15 @@ impl StableBackdropFramebufferElement {
                 src.size.w as f32 / full_size.w.max(1) as f32,
                 src.size.h as f32 / full_size.h.max(1) as f32,
             ];
-            frame.render_texture_from_to(
+            self.render_backdrop(
+                frame,
                 texture,
+                upsample,
                 src,
                 Rectangle::new(dst.loc + region_geometry.loc, region_geometry.size),
                 &region_damage,
                 &region_opaque,
-                Transform::Normal,
-                self.alpha,
-                Some(&self.program),
-                &[
+                vec![
                     Uniform::new("uv_offset", uv_offset),
                     Uniform::new("uv_scale", uv_scale),
                     Uniform::new(
@@ -3052,6 +3124,20 @@ thread_local! {
     static STAND_IN_SHADER_USED: Cell<bool> = const { Cell::new(false) };
     /// Nesting depth of `run_effect_pipeline` (sub-pipelines of `unit()` / `renderTo()`).
     static EFFECT_PIPELINE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Set by a framebuffer backdrop's pipeline run that ended on a blur and left its last
+    /// upsample to the display draw.
+    static DEFERRED_UPSAMPLE: Cell<Option<DeferredUpsample>> = const { Cell::new(None) };
+}
+
+/// The last upsample of a dual-Kawase blur, done by the display draw instead of a pass of its
+/// own: the pipeline's result is then the pyramid level one below `size`, and no blurred copy
+/// at the capture's size is kept.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DeferredUpsample {
+    /// The capture's size, the level the upsample would have written.
+    size: Size<i32, Buffer>,
+    half_pixel: [f32; 2],
+    offset: f32,
 }
 
 const FALLBACK_TEXTURE_SHADER: &str =
@@ -3532,6 +3618,82 @@ vec4 shader_main(EffectContext effect) {
         .expect("display texture shader should be initialized")
         .0
         .clone())
+}
+
+/// The display programs above with the blur's last upsample (`backdrop_blur_up.frag`) in
+/// place of their one sample, for a pipeline result that is the level below the capture.
+fn compile_upsampling_display_program(
+    renderer: &mut GlesRenderer,
+    preserve_alpha: bool,
+) -> Result<GlesTexProgram, ShaderEffectError> {
+    let cached = if preserve_alpha {
+        renderer
+            .egl_context()
+            .user_data()
+            .get::<UpsamplingDisplayProgramPreserveAlpha>()
+            .map(|program| program.0.clone())
+    } else {
+        renderer
+            .egl_context()
+            .user_data()
+            .get::<UpsamplingDisplayProgram>()
+            .map(|program| program.0.clone())
+    };
+    if let Some(program) = cached {
+        return Ok(program);
+    }
+    let finish = if preserve_alpha {
+        "if (color.a <= 0.0)\n        return vec4(0.0);\n    return vec4(color.rgb / color.a, color.a);"
+    } else {
+        "color.a = 1.0;\n    return color;"
+    };
+    let source = format!(
+        r#"
+uniform vec2 upsample_half_pixel;
+uniform float upsample_offset;
+
+vec4 upsampled(vec2 uv) {{
+    vec2 o = upsample_half_pixel * upsample_offset;
+    vec4 sum = vec4(0.0);
+    sum += texture2D(tex, uv + vec2(-o.x * 2.0, 0.0));
+    sum += texture2D(tex, uv + vec2( o.x * 2.0, 0.0));
+    sum += texture2D(tex, uv + vec2(0.0, -o.y * 2.0));
+    sum += texture2D(tex, uv + vec2(0.0,  o.y * 2.0));
+    sum += texture2D(tex, uv + vec2(-o.x,  o.y)) * 2.0;
+    sum += texture2D(tex, uv + vec2( o.x,  o.y)) * 2.0;
+    sum += texture2D(tex, uv + vec2(-o.x, -o.y)) * 2.0;
+    sum += texture2D(tex, uv + vec2( o.x, -o.y)) * 2.0;
+    return sum / 12.0;
+}}
+
+vec4 shader_main(EffectContext effect) {{
+    vec4 color = upsampled(effect.texture_uv);
+    {finish}
+}}
+"#
+    );
+    use smithay::backend::renderer::gles::UniformType;
+    let program = renderer.compile_custom_texture_shader(
+        wrap_backdrop_shader_source(&source),
+        &[
+            UniformName::new("uv_offset", UniformType::_2f),
+            UniformName::new("uv_scale", UniformType::_2f),
+            UniformName::new("rect_size", UniformType::_2f),
+            UniformName::new("render_scale", UniformType::_1f),
+            UniformName::new("clip_enabled", UniformType::_1f),
+            UniformName::new("clip_rect", UniformType::_4f),
+            UniformName::new("clip_radius", UniformType::_4f),
+            UniformName::new("upsample_half_pixel", UniformType::_2f),
+            UniformName::new("upsample_offset", UniformType::_1f),
+        ],
+    )?;
+    let user_data = renderer.egl_context().user_data();
+    if preserve_alpha {
+        user_data.insert_if_missing(|| UpsamplingDisplayProgramPreserveAlpha(program.clone()));
+    } else {
+        user_data.insert_if_missing(|| UpsamplingDisplayProgram(program.clone()));
+    }
+    Ok(program)
 }
 
 fn compile_noise_salt_program(
@@ -5438,6 +5600,7 @@ fn run_effect_pipeline(
     });
     if depth == 1 {
         STAND_IN_SHADER_USED.with(|used| used.set(false));
+        DEFERRED_UPSAMPLE.with(|slot| slot.set(None));
     }
     let result = run_effect_pipeline_inner(
         renderer,
@@ -5465,6 +5628,7 @@ fn run_effect_pipeline(
     if !degraded {
         return result;
     }
+    DEFERRED_UPSAMPLE.with(|slot| slot.set(None));
     let unprocessed = CompiledEffect {
         pipeline: Vec::new(),
         ..effect.clone()
@@ -5549,7 +5713,7 @@ fn run_effect_pipeline_inner(
         gap_stage_readback(renderer, "pipeline-input", &current);
     }
 
-    for stage in &effect.pipeline {
+    for (index, stage) in effect.pipeline.iter().enumerate() {
         let stage_label = match stage {
             EffectStage::Noise(_) => "noise",
             EffectStage::DualKawaseBlur(_) => "blur",
@@ -5572,14 +5736,23 @@ fn run_effect_pipeline_inner(
             )?,
             EffectStage::DualKawaseBlur(blur) => {
                 let pyramid = cache.as_deref_mut().map(EffectPipelineCache::blur_pyramid);
-                preblur_backdrop_texture(
+                // Only the display draw of a framebuffer backdrop knows to finish the blur.
+                let defer = finish_mode == BackdropFinishMode::DeferToDisplay
+                    && index + 1 == effect.pipeline.len()
+                    && EFFECT_PIPELINE_DEPTH.with(Cell::get) == 1;
+                let (blurred, deferred) = preblur_backdrop_texture(
                     renderer,
                     current,
                     current_size,
                     blur.radius,
                     blur.passes,
                     pyramid,
-                )?
+                    defer,
+                )?;
+                if deferred.is_some() {
+                    DEFERRED_UPSAMPLE.with(|slot| slot.set(deferred));
+                }
+                blurred
             }
             EffectStage::DirectionalBlur(blur) => apply_directional_blur_stage(
                 renderer,
@@ -6759,16 +6932,17 @@ fn gap_stage_readback(renderer: &mut GlesRenderer, label: &str, tex: &GlesTextur
     });
 }
 
-pub fn preblur_backdrop_texture(
+fn preblur_backdrop_texture(
     renderer: &mut GlesRenderer,
     texture: GlesTexture,
     size: (i32, i32),
     radius: i32,
     passes: i32,
-    pyramid_cache: Option<&mut Vec<GlesTexture>>,
-) -> Result<GlesTexture, ShaderEffectError> {
+    pyramid_cache: Option<&mut Vec<Option<GlesTexture>>>,
+    defer_last_upsample: bool,
+) -> Result<(GlesTexture, Option<DeferredUpsample>), ShaderEffectError> {
     if radius <= 0 || passes <= 0 {
-        return Ok(texture);
+        return Ok((texture, None));
     }
 
     let programs = blur_shader_programs(renderer)?;
@@ -6779,7 +6953,16 @@ pub fn preblur_backdrop_texture(
     }
 
     if let Some(pyramid) = pyramid_cache {
-        return preblur_using_pyramid(renderer, texture, size, &programs, passes, offset, pyramid);
+        return preblur_using_pyramid(
+            renderer,
+            texture,
+            size,
+            &programs,
+            passes,
+            offset,
+            pyramid,
+            defer_last_upsample,
+        );
     }
 
     // Uncached fallback for callers that do not own persistent pipeline
@@ -6806,7 +6989,7 @@ pub fn preblur_backdrop_texture(
         )?);
     }
 
-    Ok(levels[0].take().expect("the last upsample writes level 0"))
+    Ok((levels[0].take().expect("the last upsample writes level 0"), None))
 }
 
 /// One pass of the dual-Kawase chain: it reads pyramid level `from` and
@@ -6851,14 +7034,12 @@ fn kawase_plan(source_size: (i32, i32), passes: usize) -> (Vec<(i32, i32)>, Vec<
     (sizes, plan)
 }
 
-/// Reuses textures held in `pyramid` across frames; only allocates on first
-/// run or when the source size changes. Texture handle layout:
-///
-/// - `pyramid[0]` — output texture, same size as `source`
-/// - `pyramid[1..=passes]` — progressively halved intermediates
-///
-/// Each render: source → pyramid[1] → … → pyramid[passes] (down) →
-/// pyramid[passes-1] → … → pyramid[0] (up).
+/// Reuses textures held in `pyramid` across frames, made again only for a level whose size
+/// changed. Level 0 is the result, at the source's size, and levels 1 to `passes` are each half
+/// the one before: source, then down to `pyramid[passes]`, then back up to `pyramid[0]`. With
+/// `defer_last_upsample` the way up stops at level 1, which is returned with what the display
+/// draw needs to do the last upsample itself, and level 0 is not kept.
+#[allow(clippy::too_many_arguments)]
 fn preblur_using_pyramid(
     renderer: &mut GlesRenderer,
     source: GlesTexture,
@@ -6866,9 +7047,11 @@ fn preblur_using_pyramid(
     programs: &BlurShaderPrograms,
     passes: usize,
     offset: f32,
-    pyramid: &mut Vec<GlesTexture>,
-) -> Result<GlesTexture, ShaderEffectError> {
-    prepare_blur_pyramid(renderer, pyramid, source_size, passes)?;
+    pyramid: &mut Vec<Option<GlesTexture>>,
+    defer_last_upsample: bool,
+) -> Result<(GlesTexture, Option<DeferredUpsample>), ShaderEffectError> {
+    let (sizes, plan) = kawase_plan(source_size, passes);
+    prepare_blur_pyramid(renderer, pyramid, &sizes, !defer_last_upsample)?;
 
     let stage_readback = crate::env_flag!("SHOJI_GAP_STAGE_READBACK") && {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6876,13 +7059,27 @@ fn preblur_using_pyramid(
         TICK.fetch_add(1, Ordering::Relaxed).is_multiple_of(600)
     };
 
-    let (sizes, plan) = kawase_plan(source_size, passes);
+    let level = |pyramid: &[Option<GlesTexture>], index: usize| {
+        pyramid[index]
+            .clone()
+            .expect("prepare_blur_pyramid made every level a pass writes")
+    };
+    let mut deferred = None;
     for pass in plan {
+        if defer_last_upsample && pass.up && pass.to == 0 {
+            deferred = Some(DeferredUpsample {
+                size: Size::from(source_size),
+                half_pixel: pass.half_pixel,
+                offset,
+            });
+            break;
+        }
         let source_tex = if pass.from == 0 {
-            &source
+            source.clone()
         } else {
-            &pyramid[pass.from]
+            level(pyramid, pass.from)
         };
+        let target = level(pyramid, pass.to);
         let (label, program) = if pass.up {
             ("blur-upsample-pass", &programs.up)
         } else {
@@ -6890,8 +7087,8 @@ fn preblur_using_pyramid(
         };
         blur_texture_pass_into(
             renderer,
-            source_tex,
-            &pyramid[pass.to],
+            &source_tex,
+            &target,
             sizes[pass.to],
             label,
             program,
@@ -6900,52 +7097,40 @@ fn preblur_using_pyramid(
         )?;
         if stage_readback {
             let direction = if pass.up { "up" } else { "down" };
-            gap_stage_readback(
-                renderer,
-                &format!("blur-{direction}-{}", pass.to),
-                &pyramid[pass.to],
-            );
+            gap_stage_readback(renderer, &format!("blur-{direction}-{}", pass.to), &target);
         }
     }
 
-    Ok(pyramid[0].clone())
+    let result = level(pyramid, if deferred.is_some() { 1 } else { 0 });
+    Ok((result, deferred))
 }
 
-/// Ensures `pyramid` has `passes + 1` textures sized to match the
-/// down-sample chain from `source_size`. Resets the entire pyramid when the
-/// output size (`pyramid[0]`) no longer matches, then top-up creates any
-/// missing levels. Excess levels are dropped so a `passes` decrease frees
-/// the extras.
+/// Makes `pyramid` hold one texture of each size in `sizes`, keeping those already that size;
+/// level 0 only when `top`, and none past the last size, so fewer passes free the rest.
 fn prepare_blur_pyramid(
     renderer: &mut GlesRenderer,
-    pyramid: &mut Vec<GlesTexture>,
-    source_size: (i32, i32),
-    passes: usize,
+    pyramid: &mut Vec<Option<GlesTexture>>,
+    sizes: &[(i32, i32)],
+    top: bool,
 ) -> Result<(), ShaderEffectError> {
-    if let Some(first) = pyramid.first() {
-        let first_size = first.size();
-        if (first_size.w, first_size.h) != source_size {
-            pyramid.clear();
+    pyramid.resize(sizes.len(), None);
+    for (index, &(w, h)) in sizes.iter().enumerate() {
+        if index == 0 && !top {
+            pyramid[0] = None;
+            continue;
         }
-    }
-
-    let mut w = source_size.0;
-    let mut h = source_size.1;
-    for i in 0..=passes {
-        let level_size = (w.max(1), h.max(1));
-        if i >= pyramid.len() {
-            let texture = <GlesRenderer as Offscreen<GlesTexture>>::create_buffer(
-                renderer,
-                Fourcc::Abgr8888,
-                level_size.into(),
-            )?;
-            pyramid.push(texture);
+        if pyramid[index]
+            .as_ref()
+            .is_some_and(|texture| (texture.size().w, texture.size().h) == (w, h))
+        {
+            continue;
         }
-        w = max(1, w / 2);
-        h = max(1, h / 2);
+        pyramid[index] = Some(<GlesRenderer as Offscreen<GlesTexture>>::create_buffer(
+            renderer,
+            Fourcc::Abgr8888,
+            (w, h).into(),
+        )?);
     }
-
-    pyramid.truncate(passes + 1);
     Ok(())
 }
 
