@@ -1278,7 +1278,9 @@ pub enum EffectRegion {
     /// one takes input everywhere, so this falls back to the whole surface.
     Input,
     /// The blur region the client asked for through ext-background-effect. No
-    /// region means nothing is drawn.
+    /// region, or an empty one, means nothing is drawn. The pipeline runs over the
+    /// region's bounding box but only the region's own rects are drawn, and
+    /// outsets do not apply.
     BlurRegion,
 }
 

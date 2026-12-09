@@ -914,12 +914,18 @@ pub fn framebuffer_backdrop_element_for_output_rects(
 pub fn framebuffer_backdrop_element_for_layer(
     renderer: &mut GlesRenderer,
     state: &mut ShaderEffectElementState,
-    rect: LogicalRect,
+    rects: &[LogicalRect],
     effect: CompiledEffect,
     output_geo: Rectangle<i32, Logical>,
     scale: Scale<f64>,
     alpha: f32,
 ) -> Result<Option<StableBackdropFramebufferElement>, ShaderEffectError> {
+    // A layer whose effect changed (a blur region set after the first
+    // commit, or a new surface given a destroyed one's runtime id) must not
+    // run its new pipeline over the old effect's capture.
+    if !effect.uses_layer_source_input() {
+        state.layer_source = None;
+    }
     let layer_source = state
         .layer_source
         .as_ref()
@@ -927,7 +933,7 @@ pub fn framebuffer_backdrop_element_for_layer(
     let element = framebuffer_backdrop_element_for_output_rects_with_popup_source(
         renderer,
         state,
-        &[rect],
+        rects,
         effect,
         output_geo,
         scale,

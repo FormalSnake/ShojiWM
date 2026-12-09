@@ -202,6 +202,8 @@ export interface WaylandLayerSnapshot {
   readonly desiredSize: WaylandLayerDesiredSize;
   /** The process behind the layer surface's client, from its socket credentials; absent when unknown. / クライアントのソケット資格情報から得たプロセス ID。不明なら省略。 */
   readonly pid?: number;
+  /** The ext-background-effect blur region the client set, in its own logical pixels; absent when it never set one, empty when it asked for no blur. */
+  readonly blurRegion?: readonly LayerPosition[];
 }
 
 /**

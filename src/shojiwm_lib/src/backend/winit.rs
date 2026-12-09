@@ -992,7 +992,31 @@ pub fn init_winit(
     event_loop: &mut EventLoop<ShojiWM>,
     state: &mut ShojiWM,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut backend, winit) = winit::init::<GlesRenderer>()?;
+    // SHOJI_WINIT_SIZE=<w>x<h>: a window of exactly that many logical pixels,
+    // undecorated and held at that size, so a nested test session's output
+    // keeps one mode whatever room the parent compositor has.
+    let fixed = std::env::var("SHOJI_WINIT_SIZE").ok().and_then(|value| {
+        let (w, h) = value.split_once('x')?;
+        Some(smithay::reexports::winit::dpi::LogicalSize::new(
+            w.trim().parse::<f64>().ok()?,
+            h.trim().parse::<f64>().ok()?,
+        ))
+    });
+    let attributes = smithay::reexports::winit::window::WindowAttributes::default()
+        .with_title("Smithay")
+        .with_visible(true);
+    let attributes = match fixed {
+        Some(size) => attributes
+            .with_surface_size(size)
+            .with_min_surface_size(size)
+            .with_max_surface_size(size)
+            .with_resizable(false)
+            .with_decorations(false),
+        None => attributes.with_surface_size(smithay::reexports::winit::dpi::LogicalSize::new(
+            1280.0, 800.0,
+        )),
+    };
+    let (mut backend, winit) = winit::init_from_attributes::<GlesRenderer>(attributes)?;
     state
         .shm_state
         .update_formats(backend.renderer().shm_formats());
@@ -2906,10 +2930,14 @@ fn lower_layer_scene_elements(
         };
         let rects = if let Some(effect) = custom_background.as_ref() {
             layer_surface_logical_rect(output, layer_surface)
-                .and_then(|rect| {
-                    window_render::layer_effect_region_bounds(layer_surface, rect, effect.region)
+                .map(|rect| {
+                    window_render::layer_effect_region_rects(
+                        layer_surface,
+                        rect,
+                        effect.region,
+                        effect.outsets,
+                    )
                 })
-                .map(|rect| vec![expand_effect_rect(rect, effect.outsets)])
                 .unwrap_or_default()
         } else {
             protocol_background_effect_rects_for_layer(output, layer_surface)
@@ -3323,10 +3351,14 @@ fn configured_background_effect_elements_for_layer(
     };
     let rects = if let Some(effect) = custom_background {
         layer_surface_logical_rect(output, layer_surface)
-            .and_then(|rect| {
-                window_render::layer_effect_region_bounds(layer_surface, rect, effect.region)
+            .map(|rect| {
+                window_render::layer_effect_region_rects(
+                    layer_surface,
+                    rect,
+                    effect.region,
+                    effect.outsets,
+                )
             })
-            .map(|rect| vec![expand_effect_rect(rect, effect.outsets)])
             .unwrap_or_default()
     } else {
         protocol_background_effect_rects_for_layer(output, layer_surface)
@@ -3958,12 +3990,12 @@ fn custom_background_framebuffer_effect_elements_for_layer(
     alpha: f32,
     slot: &crate::ssd::WindowEffectSlot,
 ) -> Vec<WinitRenderElements> {
-    let Some(rect) = layer_surface_logical_rect(output, layer_surface)
-        .and_then(|rect| {
-            window_render::layer_effect_region_bounds(layer_surface, rect, slot.region)
+    let rects = layer_surface_logical_rect(output, layer_surface)
+        .map(|rect| {
+            window_render::layer_effect_region_rects(layer_surface, rect, slot.region, slot.outsets)
         })
-        .map(|rect| expand_effect_rect(rect, slot.outsets))
-    else {
+        .unwrap_or_default();
+    let Some(rect) = crate::backend::window::bounding_box_for_rects(&rects) else {
         return Vec::new();
     };
     let layer_id = crate::ssd::layer_runtime_id(layer_surface);
@@ -4024,7 +4056,7 @@ fn custom_background_framebuffer_effect_elements_for_layer(
     crate::backend::shader_effect::framebuffer_backdrop_element_for_layer(
         renderer,
         effect_state,
-        rect,
+        &rects,
         slot.effect.clone(),
         output_geo,
         scale,

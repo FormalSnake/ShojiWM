@@ -12139,10 +12139,14 @@ fn configured_background_effect_elements_for_layer(
     };
     let rects = if let Some(effect) = custom_background {
         layer_surface_logical_rect(output, layer_surface)
-            .and_then(|rect| {
-                window_render::layer_effect_region_bounds(layer_surface, rect, effect.region)
+            .map(|rect| {
+                window_render::layer_effect_region_rects(
+                    layer_surface,
+                    rect,
+                    effect.region,
+                    effect.outsets,
+                )
             })
-            .map(|rect| vec![expand_logical_rect(rect, effect.outsets)])
             .unwrap_or_default()
     } else {
         protocol_background_effect_rects_for_layer(output, layer_surface)
@@ -12676,10 +12680,14 @@ fn lower_layer_scene_elements(
         };
         let rects = if let Some(effect) = custom_background {
             layer_surface_logical_rect(output, layer_surface)
-                .and_then(|rect| {
-                    window_render::layer_effect_region_bounds(layer_surface, rect, effect.region)
+                .map(|rect| {
+                    window_render::layer_effect_region_rects(
+                        layer_surface,
+                        rect,
+                        effect.region,
+                        effect.outsets,
+                    )
                 })
-                .map(|rect| vec![expand_logical_rect(rect, effect.outsets)])
                 .unwrap_or_default()
         } else {
             protocol_background_effect_rects_for_layer(output, layer_surface)
@@ -13306,12 +13314,12 @@ fn custom_background_framebuffer_effect_elements_for_layer(
     >,
     slot: &crate::ssd::WindowEffectSlot,
 ) -> Result<Vec<TtyRenderElements>, Box<dyn std::error::Error>> {
-    let Some(rect) = layer_surface_logical_rect(output, layer_surface)
-        .and_then(|rect| {
-            window_render::layer_effect_region_bounds(layer_surface, rect, slot.region)
+    let rects = layer_surface_logical_rect(output, layer_surface)
+        .map(|rect| {
+            window_render::layer_effect_region_rects(layer_surface, rect, slot.region, slot.outsets)
         })
-        .map(|rect| expand_logical_rect(rect, slot.outsets))
-    else {
+        .unwrap_or_default();
+    let Some(rect) = crate::backend::window::bounding_box_for_rects(&rects) else {
         return Ok(Vec::new());
     };
     let layer_id = crate::ssd::layer_runtime_id(layer_surface);
@@ -13374,7 +13382,7 @@ fn custom_background_framebuffer_effect_elements_for_layer(
         crate::backend::shader_effect::framebuffer_backdrop_element_for_layer(
             renderer,
             state,
-            rect,
+            &rects,
             slot.effect.clone(),
             output_geo,
             scale,

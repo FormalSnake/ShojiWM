@@ -319,12 +319,75 @@ pub fn bounding_box_for_rects(
     ))
 }
 
-/// The global logical bounds that a layer's backdrop `behind` effect covers for
+/// The ext-background-effect blur region `layer_surface` set, in its own logical
+/// pixels and cut to `width` x `height`; `None` when it never set one.
+pub fn layer_blur_region(
+    layer_surface: &LayerSurface,
+    width: i32,
+    height: i32,
+) -> Option<Vec<crate::ssd::LogicalRect>> {
+    let region = with_states(layer_surface.wl_surface(), |states| {
+        states
+            .cached_state
+            .get::<BackgroundEffectSurfaceCachedState>()
+            .current()
+            .blur_region
+            .clone()
+    })?;
+    Some(region_rects_within_bounds(
+        &region,
+        crate::ssd::LogicalRect::new(0, 0, width, height),
+    ))
+}
+
+/// The global logical rects a layer's backdrop `behind` effect covers for
 /// `region` (see [`crate::ssd::EffectRegion`]); `layer_rect` is the layer's global
-/// rect. `None` when the region is empty: there is nothing to draw behind.
+/// rect. `Surface` and `Input` give one rect, their bounds grown by `outsets`;
+/// `BlurRegion` gives the client's own rects, so a rounded card blurs inside
+/// its arcs and not over the box around them. Empty when there is nothing to
+/// draw behind.
 ///
 /// Both regions are double-buffered surface state, so they switch on the same
 /// commit as the buffer they describe.
+pub fn layer_effect_region_rects(
+    layer_surface: &LayerSurface,
+    layer_rect: crate::ssd::LogicalRect,
+    region: crate::ssd::EffectRegion,
+    outsets: crate::ssd::EffectOutsets,
+) -> Vec<crate::ssd::LogicalRect> {
+    if region == crate::ssd::EffectRegion::BlurRegion {
+        return layer_blur_region(layer_surface, layer_rect.width, layer_rect.height)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|rect| {
+                crate::ssd::LogicalRect::new(
+                    layer_rect.x + rect.x,
+                    layer_rect.y + rect.y,
+                    rect.width,
+                    rect.height,
+                )
+            })
+            .collect();
+    }
+    layer_effect_region_bounds(layer_surface, layer_rect, region)
+        .map(|rect| {
+            vec![crate::ssd::LogicalRect::new(
+                rect.x.saturating_sub(outsets.left),
+                rect.y.saturating_sub(outsets.top),
+                rect.width
+                    .saturating_add(outsets.left)
+                    .saturating_add(outsets.right),
+                rect.height
+                    .saturating_add(outsets.top)
+                    .saturating_add(outsets.bottom),
+            )]
+        })
+        .unwrap_or_default()
+}
+
+/// The global logical bounds that a layer's backdrop `behind` effect covers for
+/// `region` (see [`crate::ssd::EffectRegion`]); `layer_rect` is the layer's global
+/// rect. `None` when the region is empty: there is nothing to draw behind.
 pub fn layer_effect_region_bounds(
     layer_surface: &LayerSurface,
     layer_rect: crate::ssd::LogicalRect,

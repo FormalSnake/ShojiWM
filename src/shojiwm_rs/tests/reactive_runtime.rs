@@ -977,6 +977,7 @@ fn layers_are_listed_from_the_bottom_of_the_stack_to_its_top() {
 
     let layer = |id: &str, kind: LayerKindSnapshot| WaylandLayerSnapshot {
         pid: None,
+        blur_region: None,
         id: id.into(),
         namespace: Some(id.into()),
         layer: kind,

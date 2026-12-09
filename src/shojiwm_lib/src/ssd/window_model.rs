@@ -609,6 +609,11 @@ pub struct WaylandLayerSnapshot {
     /// credentials; `None` when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<i32>,
+    /// The blur region the client set through ext-background-effect, in the
+    /// surface's own logical pixels and cut to its size; `None` when it never
+    /// set one. An empty list is a client asking for no blur at all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blur_region: Option<Vec<LayerPositionSnapshot>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -1448,6 +1453,22 @@ impl ShojiWM {
                 .wl_surface()
                 .client()
                 .and_then(|client| crate::state::client_pid(&self.display_handle, &client)),
+            blur_region: crate::backend::window::layer_blur_region(
+                layer,
+                geometry.size.w,
+                geometry.size.h,
+            )
+            .map(|rects| {
+                rects
+                    .into_iter()
+                    .map(|rect| LayerPositionSnapshot {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                    })
+                    .collect()
+            }),
         }
     }
 

@@ -4865,6 +4865,7 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
 
         let layer = WaylandLayerSnapshot {
             pid: None,
+            blur_region: None,
             id: "layer-1".into(),
             namespace: Some("test".into()),
             layer: shojiwm_lib::ssd::window_model::LayerKindSnapshot::Top,
