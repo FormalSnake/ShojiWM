@@ -6,7 +6,7 @@
 //! presentation feedback, and a timer at the output's refresh rate stands in
 //! for the vblank.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::{
     backend::{
@@ -44,6 +44,10 @@ pub(super) struct HeadlessTarget {
     /// Bumped by every queued frame, so a stale timer does nothing.
     generation: u64,
     frame_duration: Duration,
+    /// When the last frame completed. The next one completes on the grid of
+    /// refresh periods from it, so the time a frame takes to render does not
+    /// stretch the period.
+    last_vblank: Option<Instant>,
     node: DrmNode,
     crtc: crtc::Handle,
     loop_handle: LoopHandle<'static, ShojiWM>,
@@ -78,13 +82,15 @@ impl HeadlessTarget {
         })
     }
 
-    /// Complete the frame one refresh period from now, as a vblank would.
+    /// Complete the frame on the next refresh boundary, as a vblank would.
     pub(super) fn queue_frame(&mut self, feedback: OutputPresentationFeedback) {
         self.in_flight = Some(feedback);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let (node, crtc) = (self.node, self.crtc);
-        let timer = Timer::from_duration(self.frame_duration);
+        let deadline = next_vblank(self.last_vblank, self.frame_duration, Instant::now());
+        self.last_vblank = Some(deadline);
+        let timer = Timer::from_deadline(deadline);
         let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
             let current = state
                 .tty_backends
@@ -146,6 +152,7 @@ pub(crate) fn attach_headless_output(
         in_flight: None,
         generation: 0,
         frame_duration,
+        last_vblank: None,
         node,
         crtc,
         loop_handle,
@@ -166,6 +173,19 @@ pub(crate) fn attach_headless_output(
     backend.surfaces.insert(crtc, surface);
     announce_output_icc_profiles(state);
     Ok(())
+}
+
+/// The first refresh boundary after `now` on the grid `last` started, `last`
+/// itself while it is still ahead, or one period from `now` with no grid yet.
+fn next_vblank(last: Option<Instant>, period: Duration, now: Instant) -> Instant {
+    let Some(last) = last.filter(|_| !period.is_zero()) else {
+        return now + period;
+    };
+    if last > now {
+        return last;
+    }
+    let behind = now.duration_since(last).as_nanos() / period.as_nanos();
+    last + period * (behind as u32 + 1)
 }
 
 fn mode_frame_duration(mode: Mode) -> Duration {
@@ -197,5 +217,25 @@ pub(crate) fn detach_headless_output(state: &mut ShojiWM, output: &Output) {
         backend.surfaces.retain(|_, surface| {
             !(matches!(surface.target, SurfaceTarget::Headless(_)) && surface.output == *output)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_complete_on_the_refresh_grid_however_long_they_render() {
+        let period = Duration::from_nanos(8_333_333);
+        let start = Instant::now();
+        assert_eq!(next_vblank(None, period, start), start + period);
+        let first = start + period;
+        let late_render = first + Duration::from_millis(3);
+        assert_eq!(
+            next_vblank(Some(first), period, late_render),
+            first + period
+        );
+        let idle = first + period * 5 + Duration::from_millis(1);
+        assert_eq!(next_vblank(Some(first), period, idle), first + period * 6);
     }
 }
