@@ -8688,6 +8688,7 @@ fn transform_clipped_elements(
     elements
         .into_iter()
         .map(|element| {
+            let element = element.without_opaque_regions();
             let debug_label = element.debug_label().map(|label| label.to_owned());
             let pre_transform_geometry = element.geometry(Scale::from((1.0, 1.0)));
             let transformed = RelocateRenderElement::from_element(
@@ -17916,6 +17917,11 @@ fn tty_window_stack_elements(
                         .flat_map(|element| match element {
                             window_render::WindowClipElement::Clipped(element)
                             | window_render::WindowClipElement::ColorConverted(element) => {
+                                let element = if ignore_opaque {
+                                    element.without_opaque_regions()
+                                } else {
+                                    element
+                                };
                                 transform_clipped_elements(vec![element], visual_state)
                             }
                             window_render::WindowClipElement::Raw(element) => {
@@ -17995,6 +18001,11 @@ fn tty_window_stack_elements(
                     .flat_map(|element| match element {
                         window_render::WindowClipElement::Clipped(element)
                         | window_render::WindowClipElement::ColorConverted(element) => {
+                            let element = if ignore_opaque {
+                                element.without_opaque_regions()
+                            } else {
+                                element
+                            };
                             transform_clipped_elements(vec![element], visual_state)
                         }
                         window_render::WindowClipElement::Raw(element) => {
