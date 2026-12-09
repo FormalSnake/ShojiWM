@@ -1089,7 +1089,9 @@ type GbmDrmOutput = DrmOutput<
 mod feedback;
 pub(crate) mod foreign_buffer;
 mod headless;
-pub(crate) use headless::{attach_headless_output, detach_headless_output};
+pub(crate) use headless::{
+    attach_headless_output, detach_headless_output, headless_output_mode_changed,
+};
 
 /// Where a surface's frames go: a connector's CRTC, or nowhere for an output
 /// with no connector (see [`crate::headless_output`]).

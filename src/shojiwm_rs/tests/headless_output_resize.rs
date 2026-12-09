@@ -1,6 +1,7 @@
 //! Resizing a headless output keeps the output: clients keep their wl_output
 //! and see the new mode on it, and its layer surfaces are configured to the
-//! new size instead of closed.
+//! new size instead of closed. The refresh rate it was made with stays until
+//! a resize names another.
 
 mod common;
 
@@ -11,6 +12,7 @@ fn setup() {
     COMPOSITOR.output.create(HeadlessOutputOptions {
         width: 800,
         height: 600,
+        refresh_rate: Some(120.0),
         ..Default::default()
     });
     // What the test asks of the compositor from outside a callback is
@@ -33,7 +35,18 @@ fn a_resized_headless_output_keeps_its_wl_output_and_layers() {
     let id = headless.id().protocol_id();
     assert_eq!(session.client.output_modes.last(), Some(&(id, 800, 600)));
 
-    COMPOSITOR.output.resize("HEADLESS-1", 1000, 500);
+    let refresh_rate = || {
+        COMPOSITOR
+            .output
+            .get("HEADLESS-1")
+            .unwrap()
+            .resolution
+            .unwrap()
+            .refresh_rate
+    };
+    assert_eq!(refresh_rate(), 120.0);
+
+    COMPOSITOR.output.resize("HEADLESS-1", 1000, 500, None);
     session.roundtrip();
     session
         .state
@@ -56,6 +69,7 @@ fn a_resized_headless_output_keeps_its_wl_output_and_layers() {
         .resolution
         .unwrap();
     assert_eq!((resolution.width, resolution.height), (1000, 500));
+    assert_eq!(refresh_rate(), 120.0);
     let layers = COMPOSITOR.layer.list();
     assert_eq!(layers.len(), 1);
     assert_eq!(layers[0].output_name, "HEADLESS-1");
@@ -65,8 +79,18 @@ fn a_resized_headless_output_keeps_its_wl_output_and_layers() {
         session.client.output_modes.len(),
         session.client.layer_configures.len(),
     );
-    COMPOSITOR.output.resize("HEADLESS-1", 1000, 500);
+    COMPOSITOR.output.resize("HEADLESS-1", 1000, 500, None);
     session.roundtrip();
     assert_eq!(session.client.output_modes.len(), modes);
     assert_eq!(session.client.layer_configures.len(), configures);
+
+    COMPOSITOR
+        .output
+        .resize("HEADLESS-1", 1000, 500, Some(144.0));
+    session.roundtrip();
+    assert_eq!(refresh_rate(), 144.0);
+    assert!(
+        session.client.output_modes.len() > modes,
+        "the wl_output never saw the new refresh rate",
+    );
 }

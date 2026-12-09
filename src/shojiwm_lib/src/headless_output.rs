@@ -16,8 +16,11 @@ use tracing::{info, warn};
 
 use crate::state::ShojiWM;
 
-/// Refresh rate of a headless output, in mHz.
-const REFRESH: i32 = 60_000;
+/// Refresh rate of a headless output the config names none for, in Hz.
+const DEFAULT_REFRESH_RATE: f64 = 60.0;
+/// Refresh rates a headless output runs at, in Hz; others are clamped into it.
+const MIN_REFRESH_RATE: f64 = 1.0;
+const MAX_REFRESH_RATE: f64 = 480.0;
 /// Largest width or height of a headless output, in pixels.
 const MAX_SIZE: i32 = 16_384;
 
@@ -29,6 +32,8 @@ pub enum RuntimeHeadlessOutputRequest {
         width: i32,
         height: i32,
         scale: Option<f64>,
+        /// In Hz, like a display configuration's `refreshRate`; 60 when `None`.
+        refresh_rate: Option<f64>,
     },
     Remove {
         name: String,
@@ -37,7 +42,18 @@ pub enum RuntimeHeadlessOutputRequest {
         name: String,
         width: i32,
         height: i32,
+        /// In Hz; the output keeps the rate it has when `None`.
+        refresh_rate: Option<f64>,
     },
+}
+
+/// `refresh_rate` (Hz) as a mode's refresh in mHz, clamped to the rates a
+/// headless output runs at.
+fn refresh_mhz(refresh_rate: f64) -> Result<i32, String> {
+    if !refresh_rate.is_finite() {
+        return Err(format!("{refresh_rate} is not a refresh rate"));
+    }
+    Ok((refresh_rate.clamp(MIN_REFRESH_RATE, MAX_REFRESH_RATE) * 1000.0).round() as i32)
 }
 
 impl ShojiWM {
@@ -48,13 +64,15 @@ impl ShojiWM {
                 width,
                 height,
                 scale,
-            } => self.create_headless_output(name, *width, *height, *scale),
+                refresh_rate,
+            } => self.create_headless_output(name, *width, *height, *scale, *refresh_rate),
             RuntimeHeadlessOutputRequest::Remove { name } => self.remove_headless_output(name),
             RuntimeHeadlessOutputRequest::Resize {
                 name,
                 width,
                 height,
-            } => self.resize_headless_output(name, *width, *height),
+                refresh_rate,
+            } => self.resize_headless_output(name, *width, *height, *refresh_rate),
         };
         if let Err(error) = result {
             warn!(?request, %error, "headless output request failed");
@@ -75,6 +93,7 @@ impl ShojiWM {
         width: i32,
         height: i32,
         scale: Option<f64>,
+        refresh_rate: Option<f64>,
     ) -> Result<(), String> {
         if self.winit_backend.is_some() {
             return Err("a nested session has no headless outputs".into());
@@ -92,6 +111,7 @@ impl ShojiWM {
         {
             return Err(format!("{scale} is not an output scale"));
         }
+        let refresh = refresh_mhz(refresh_rate.unwrap_or(DEFAULT_REFRESH_RATE))?;
         if self
             .runtime_connected_outputs()
             .iter()
@@ -112,7 +132,7 @@ impl ShojiWM {
         );
         let mode = Mode {
             size: (width, height).into(),
-            refresh: REFRESH,
+            refresh,
         };
         output.set_preferred(mode);
         output.change_current_state(
@@ -135,6 +155,7 @@ impl ShojiWM {
             width,
             height,
             ?scale,
+            refresh_mhz = refresh,
             "created headless output"
         );
         self.apply_runtime_display_configuration();
@@ -159,6 +180,7 @@ impl ShojiWM {
         name: &str,
         width: i32,
         height: i32,
+        refresh_rate: Option<f64>,
     ) -> Result<(), String> {
         let Some(index) = self.headless_output_index(name) else {
             return Err(format!("{name} is not a headless output"));
@@ -169,11 +191,18 @@ impl ShojiWM {
             ));
         }
         let output = self.headless_outputs[index].clone();
+        let previous = output.current_mode();
+        let refresh = match refresh_rate {
+            Some(refresh_rate) => refresh_mhz(refresh_rate)?,
+            None => match previous {
+                Some(previous) => previous.refresh,
+                None => refresh_mhz(DEFAULT_REFRESH_RATE)?,
+            },
+        };
         let mode = Mode {
             size: (width, height).into(),
-            refresh: REFRESH,
+            refresh,
         };
-        let previous = output.current_mode();
         if previous == Some(mode) {
             return Ok(());
         }
@@ -182,12 +211,35 @@ impl ShojiWM {
         if let Some(previous) = previous {
             output.delete_mode(previous);
         }
-        info!(output = name, width, height, "resized headless output");
+        crate::backend::tty::headless_output_mode_changed(self, &output);
+        info!(
+            output = name,
+            width,
+            height,
+            refresh_mhz = refresh,
+            "resized headless output"
+        );
         self.apply_runtime_display_configuration();
         // Layer surfaces are only arranged on their own commits otherwise.
         layer_map_for_output(&output).arrange();
         self.notify_runtime_outputs_changed();
         self.schedule_redraw();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refresh_mhz;
+
+    #[test]
+    fn refresh_rates_are_millihertz_clamped_to_one_to_480_hz() {
+        assert_eq!(refresh_mhz(60.0), Ok(60_000));
+        assert_eq!(refresh_mhz(119.88), Ok(119_880));
+        assert_eq!(refresh_mhz(0.0), Ok(1_000));
+        assert_eq!(refresh_mhz(-5.0), Ok(1_000));
+        assert_eq!(refresh_mhz(1000.0), Ok(480_000));
+        assert!(refresh_mhz(f64::NAN).is_err());
+        assert!(refresh_mhz(f64::INFINITY).is_err());
     }
 }

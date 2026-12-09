@@ -403,18 +403,24 @@ wlsunset -l 52.4 -L 4.9
 ```ts
 const name = COMPOSITOR.output.create({width: 1280, height: 720}); // 'HEADLESS-1'
 COMPOSITOR.output.create({name: 'stream', width: 1920, height: 1080, scale: 1.5});
+COMPOSITOR.output.create({name: 'fast', width: 1920, height: 1080, refreshRate: 120});
 COMPOSITOR.output.resize(name, {width: 1920, height: 1080});
+COMPOSITOR.output.resize('fast', {width: 1920, height: 1080, refreshRate: 144});
 COMPOSITOR.output.remove(name);
 ```
 
-`COMPOSITOR.output.resize`（Rust では `resize(name, 1920, 1080)`）は出力を残したまま
+`COMPOSITOR.output.resize`（Rust では `resize(name, 1920, 1080, None)`）は出力を残したまま
 サイズを変えます。クライアントは同じ `wl_output` で新しいモードを受け取り、その上の
 レイヤーサーフェスは新しいサイズで configure され、ウィンドウもそのまま残ります。
-今と同じサイズへの変更では何も起きません。
+今と同じサイズとリフレッシュレートへの変更では何も起きません。
+
+`refreshRate` はディスプレイ設定と同じく Hz で、出力のフレームの間隔を決めます。
+フレームコールバックとプレゼンテーションフィードバックはそのレートで届きます。
+`create` で省くと 60、`resize` で省くと今のレートのままです。1〜480 Hz に丸められます。
 
 `name` を省くと、使われていない最小の `n` で `HEADLESS-<n>` になります。`scale` は
 初期スケールで、ほかの出力と同じく `configure` で変えられます。Rust の設定では
-`COMPOSITOR.output.create(HeadlessOutputOptions { width: 1280, height: 720, ..Default::default() })`
+`COMPOSITOR.output.create(HeadlessOutputOptions { width: 1280, height: 720, refresh_rate: Some(120.0), ..Default::default() })`
 です。
 
 以後は、誰も見ていないだけの通常の出力です:
@@ -426,7 +432,7 @@ COMPOSITOR.output.remove(name);
   並びます。
 - ポインターは実際の画面と同じように移動できます。
 - スクリーンショットや画面共有（`grim -o`、画面共有ポータル）が使えます。描画は
-  60 Hz で、それらとその出力上のクライアントのためだけに行われます。
+  出力のリフレッシュレートで、それらとその出力上のクライアントのためだけに行われます。
 
 ヘッドレス出力は TTY セッションでのみ使え、ネスト実行にはありません。削除するか
 コンポジターが終了するまで残り、設定の再読み込みでも消えません。起動時に作る

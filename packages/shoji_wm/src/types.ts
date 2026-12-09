@@ -1379,6 +1379,11 @@ export interface HeadlessOutputSize {
   width: number;
   /** Height in pixels. / 高さ（ピクセル）。 */
   height: number;
+  /**
+   * Refresh rate in Hz, clamped to 1 to 480. Keeps the rate it has when omitted.
+   * リフレッシュレート（Hz、1〜480 に丸められます）。省略すると現在のレートのままです。
+   */
+  refreshRate?: number;
 }
 
 /** Options of `COMPOSITOR.output.create`. / `COMPOSITOR.output.create` のオプション。 */
@@ -1397,6 +1402,12 @@ export interface HeadlessOutputOptions {
    * 初期スケール。ディスプレイ設定で変更できます。
    */
   scale?: number;
+  /**
+   * Refresh rate in Hz, which paces its frames: 60 when omitted, clamped to
+   * 1 to 480.
+   * フレームの間隔を決めるリフレッシュレート（Hz）。省略すると 60、1〜480 に丸められます。
+   */
+  refreshRate?: number;
 }
 
 export type OutputResolutionPreference =

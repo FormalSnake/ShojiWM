@@ -1104,8 +1104,8 @@ impl OutputController {
         });
     }
 
-    /// `create({ name?, width, height, scale? })`: add an output with no
-    /// connector and return its name. It is an ordinary output from then on:
+    /// `create({ name?, width, height, scale?, refresh_rate? })`: add an
+    /// output with no connector and return its name. It is an ordinary output from then on:
     /// clients see it, the display configuration places it (right of the
     /// connected outputs unless told otherwise), the pointer crosses onto it
     /// and screen capture records it. Without a name it is `HEADLESS-<n>`,
@@ -1127,20 +1127,23 @@ impl OutputController {
                 width: options.width,
                 height: options.height,
                 scale: options.scale,
+                refresh_rate: options.refresh_rate,
             },
         ));
         name
     }
 
-    /// `resize(name, width, height)`: give an output [`create`](Self::create)
-    /// made another size in pixels. It keeps its wl_output, so clients and
-    /// the layer surfaces and windows on it stay.
-    pub fn resize(&self, name: &str, width: i32, height: i32) {
+    /// `resize(name, width, height, refresh_rate)`: give an output
+    /// [`create`](Self::create) made another size in pixels, and another
+    /// refresh rate in Hz unless `refresh_rate` is `None`. It keeps its
+    /// wl_output, so clients and the layer surfaces and windows on it stay.
+    pub fn resize(&self, name: &str, width: i32, height: i32, refresh_rate: Option<f64>) {
         runtime::send(HostMessage::HeadlessOutput(
             RuntimeHeadlessOutputRequest::Resize {
                 name: name.to_string(),
                 width,
                 height,
+                refresh_rate,
             },
         ));
     }
@@ -1171,6 +1174,9 @@ pub struct HeadlessOutputOptions {
     pub height: i32,
     /// The scale it starts with; the display configuration can change it.
     pub scale: Option<f64>,
+    /// Refresh rate in Hz, which paces its frames: 60 when `None`, clamped
+    /// to 1 to 480.
+    pub refresh_rate: Option<f64>,
 }
 
 pub use shojiwm_lib::output_power::OutputPowerMode as OutputPower;

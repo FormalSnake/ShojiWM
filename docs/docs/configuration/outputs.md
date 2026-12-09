@@ -413,19 +413,26 @@ returns its name; `COMPOSITOR.output.remove` takes it away again.
 ```ts
 const name = COMPOSITOR.output.create({width: 1280, height: 720}); // 'HEADLESS-1'
 COMPOSITOR.output.create({name: 'stream', width: 1920, height: 1080, scale: 1.5});
+COMPOSITOR.output.create({name: 'fast', width: 1920, height: 1080, refreshRate: 120});
 COMPOSITOR.output.resize(name, {width: 1920, height: 1080});
+COMPOSITOR.output.resize('fast', {width: 1920, height: 1080, refreshRate: 144});
 COMPOSITOR.output.remove(name);
 ```
 
 `COMPOSITOR.output.resize` gives it another size in place (`resize(name, 1920,
-1080)` in Rust): clients keep its `wl_output` and get the new mode, layer
+1080, None)` in Rust): clients keep its `wl_output` and get the new mode, layer
 surfaces on it are configured to the new size, and windows stay. Resizing to
-the size it has does nothing.
+the size and refresh rate it has does nothing.
+
+`refreshRate` is in Hz, like a display configuration's, and paces the output's
+frames: frame callbacks and presentation feedback come at that rate. It is 60
+when `create` names none, and `resize` without one keeps the rate the output
+has. Rates are clamped to 1 to 480 Hz.
 
 Without a `name` it is `HEADLESS-<n>`, the lowest `n` not in use. `scale` is the
 scale it starts with; `configure` can set a different one like for any output.
 In a Rust config it is
-`COMPOSITOR.output.create(HeadlessOutputOptions { width: 1280, height: 720, ..Default::default() })`.
+`COMPOSITOR.output.create(HeadlessOutputOptions { width: 1280, height: 720, refresh_rate: Some(120.0), ..Default::default() })`.
 
 From then on it is an ordinary output that nobody looks at:
 
@@ -436,7 +443,7 @@ From then on it is an ordinary output that nobody looks at:
   of the connected outputs at y 0, in the order the headless outputs were made.
 - The pointer crosses onto it like onto a real screen.
 - Screenshots and screencasts of it work (`grim -o`, the screencast portal). It
-  renders at 60 Hz, only for those and for the clients on it.
+  renders at its refresh rate, only for those and for the clients on it.
 
 Headless outputs need a TTY session; nested sessions have none. They last until
 removed or until the compositor exits, across config reloads too. A config that

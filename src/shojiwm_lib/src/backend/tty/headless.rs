@@ -131,7 +131,7 @@ pub(crate) fn attach_headless_output(
     let mode = output
         .current_mode()
         .ok_or("a headless output needs a mode")?;
-    let frame_duration = Duration::from_secs_f64(1_000f64 / mode.refresh as f64);
+    let frame_duration = mode_frame_duration(mode);
     let loop_handle = state.loop_handle.clone();
     let backend = state.tty_backends.get_mut(&node).unwrap();
     let crtc = (FIRST_HEADLESS_CRTC..u32::MAX)
@@ -166,6 +166,29 @@ pub(crate) fn attach_headless_output(
     backend.surfaces.insert(crtc, surface);
     announce_output_icc_profiles(state);
     Ok(())
+}
+
+fn mode_frame_duration(mode: Mode) -> Duration {
+    Duration::from_secs_f64(1_000f64 / mode.refresh.max(1) as f64)
+}
+
+/// Pace `output`'s frames at its current mode's refresh rate.
+pub(crate) fn headless_output_mode_changed(state: &mut ShojiWM, output: &Output) {
+    let Some(mode) = output.current_mode() else {
+        return;
+    };
+    let frame_duration = mode_frame_duration(mode);
+    for backend in state.tty_backends.values_mut() {
+        for surface in backend.surfaces.values_mut() {
+            if surface.output != *output {
+                continue;
+            }
+            if let SurfaceTarget::Headless(headless) = &mut surface.target {
+                headless.frame_duration = frame_duration;
+                surface.frame_duration = frame_duration;
+            }
+        }
+    }
 }
 
 /// Take `output` out of the render loop.

@@ -728,7 +728,7 @@ fn op_shoji_clear_color(state: &mut OpState, r: f64, g: f64, b: f64, a: f64) {
 }
 
 /// `COMPOSITOR.output.create` / `resize` / `remove`. The SDK picks the name
-/// and checks the size; a `scale` of 0 is none.
+/// and checks the size; a `scale` or `refresh_rate` (Hz) of 0 is none.
 #[op2(fast)]
 fn op_shoji_headless_output(
     #[string] action: &str,
@@ -736,8 +736,10 @@ fn op_shoji_headless_output(
     width: i32,
     height: i32,
     scale: f64,
+    refresh_rate: f64,
 ) -> Result<(), std::io::Error> {
     use shojiwm_lib::headless_output::RuntimeHeadlessOutputRequest;
+    let refresh_rate = (refresh_rate > 0.0).then_some(refresh_rate);
     let name = name.to_string();
     let request = match action {
         "create" => RuntimeHeadlessOutputRequest::Create {
@@ -745,11 +747,13 @@ fn op_shoji_headless_output(
             width,
             height,
             scale: (scale > 0.0).then_some(scale),
+            refresh_rate,
         },
         "resize" => RuntimeHeadlessOutputRequest::Resize {
             name,
             width,
             height,
+            refresh_rate,
         },
         "remove" => RuntimeHeadlessOutputRequest::Remove { name },
         _ => {

@@ -344,6 +344,7 @@ type NativeHeadlessOutput = (
   width: number,
   height: number,
   scale: number,
+  refreshRate: number,
 ) => void;
 
 function nativeHeadlessOutput(): NativeHeadlessOutput | undefined {
@@ -353,6 +354,14 @@ function nativeHeadlessOutput(): NativeHeadlessOutput | undefined {
 
 /** Names given to headless outputs that the output state may not show yet. */
 const createdHeadlessOutputs = new Set<string>();
+
+function checkHeadlessOutputRefreshRate(refreshRate: number | undefined): void {
+  if (refreshRate !== undefined && !(Number.isFinite(refreshRate) && refreshRate > 0)) {
+    throw new TypeError(
+      `headless output refreshRate must be a positive number, got ${String(refreshRate)}`,
+    );
+  }
+}
 
 function checkHeadlessOutputSize(width: number, height: number): void {
   for (const [field, value] of [
@@ -368,8 +377,9 @@ function checkHeadlessOutputSize(width: number, height: number): void {
 }
 
 export function createHeadlessOutput(options: HeadlessOutputOptions): string {
-  const { width, height, scale } = options;
+  const { width, height, scale, refreshRate } = options;
   checkHeadlessOutputSize(width, height);
+  checkHeadlessOutputRefreshRate(refreshRate);
   if (scale !== undefined && !(Number.isFinite(scale) && scale > 0)) {
     throw new TypeError(
       `headless output scale must be a positive number, got ${String(scale)}`,
@@ -387,7 +397,7 @@ export function createHeadlessOutput(options: HeadlessOutputOptions): string {
     name = `HEADLESS-${n}`;
   }
   createdHeadlessOutputs.add(name);
-  nativeHeadlessOutput()?.("create", name, width, height, scale ?? 0);
+  nativeHeadlessOutput()?.("create", name, width, height, scale ?? 0, refreshRate ?? 0);
   return name;
 }
 
@@ -396,12 +406,20 @@ export function resizeHeadlessOutput(
   size: HeadlessOutputSize,
 ): void {
   checkHeadlessOutputSize(size.width, size.height);
-  nativeHeadlessOutput()?.("resize", outputName, size.width, size.height, 0);
+  checkHeadlessOutputRefreshRate(size.refreshRate);
+  nativeHeadlessOutput()?.(
+    "resize",
+    outputName,
+    size.width,
+    size.height,
+    0,
+    size.refreshRate ?? 0,
+  );
 }
 
 export function removeHeadlessOutput(outputName: string): void {
   createdHeadlessOutputs.delete(outputName);
-  nativeHeadlessOutput()?.("remove", outputName, 0, 0, 0);
+  nativeHeadlessOutput()?.("remove", outputName, 0, 0, 0, 0);
 }
 
 export const OUTPUT_CONTROLLER: OutputController = {
