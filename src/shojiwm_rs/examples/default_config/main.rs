@@ -1388,6 +1388,7 @@ mod tests {
             detected_subpixel: Default::default(),
             hdr_supported: false,
             hdmi: None,
+            vrr: Default::default(),
         }
     }
 

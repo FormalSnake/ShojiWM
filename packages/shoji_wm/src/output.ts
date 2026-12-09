@@ -46,6 +46,7 @@ function cloneOutputState(
         availableModes: snapshot.availableModes.map((mode) => ({ ...mode })),
         hdrSupported: snapshot.hdrSupported,
         hdmi: snapshot.hdmi ? { ...snapshot.hdmi } : undefined,
+        vrr: snapshot.vrr,
       },
     ]),
   );
@@ -80,6 +81,7 @@ function normalizeOutputState(
         availableModes: snapshot.availableModes.map((mode) => ({ ...mode })),
         hdrSupported: snapshot.hdrSupported,
         hdmi: snapshot.hdmi ? { ...snapshot.hdmi } : undefined,
+        vrr: snapshot.vrr,
       },
     ]),
   );

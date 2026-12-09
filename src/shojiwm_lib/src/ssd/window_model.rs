@@ -691,6 +691,7 @@ pub struct WaylandOutputSnapshot {
     /// modes are actually reachable at a given bit depth. `None` for non-HDMI
     /// outputs and for sinks that publish no vendor block.
     pub hdmi: Option<HdmiLinkSnapshot>,
+    pub vrr: OutputVrrState,
 }
 
 /// What the HDMI sink says its link can carry.
@@ -721,6 +722,28 @@ pub enum OutputSubpixelSnapshot {
     VerticalRgb,
     #[serde(rename = "vertical-bgr")]
     VerticalBgr,
+}
+
+/// Whether an output runs at a variable refresh rate and, when it does not,
+/// why. Every reason but `Off` means the display config asked for VRR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum OutputVrrState {
+    /// The display config leaves VRR off.
+    #[default]
+    Off,
+    Active,
+    /// The connector does not report `vrr_capable`, or the output is not a
+    /// DRM one.
+    NotCapable,
+    /// The driver refused VRR on this mode: its test commit failed, or a
+    /// frame with VRR was rejected and went out without it. Not tried again
+    /// until the mode or the connector changes.
+    Rejected,
+    /// Switching VRR on this mode takes a modeset, which the compositor does
+    /// not make for it. Left off until the mode or the connector changes.
+    NeedsModeset,
 }
 
 impl From<smithay::output::Subpixel> for OutputSubpixelSnapshot {

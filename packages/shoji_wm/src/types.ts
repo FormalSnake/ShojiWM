@@ -1459,6 +1459,18 @@ export type OutputSubpixel =
   | "vertical-rgb"
   | "vertical-bgr";
 
+/**
+ * Whether an output runs at a variable refresh rate and, when it does not,
+ * why. Every value but `"off"` means the display config asked for VRR.
+ * 出力が可変リフレッシュレートで動いているか、そうでなければその理由。
+ */
+export type OutputVrrState =
+  | "off"
+  | "active"
+  | "notCapable"
+  | "rejected"
+  | "needsModeset";
+
 export interface OutputExtendConfigEntry {
   mode?: "extend";
   /**
@@ -1522,14 +1534,15 @@ export interface OutputExtendConfigEntry {
   /**
    * Variable refresh rate (adaptive sync, FreeSync, G-Sync Compatible): the
    * panel waits for each frame instead of refreshing at a fixed rate. Only
-   * outputs whose connector reports `vrr_capable` take it; switching it may
-   * cost a modeset. Default `false`. A config can turn it on and off at any
+   * outputs whose connector reports `vrr_capable` take it, and a switch that
+   * would need a modeset is left off. Default `false`. `OutputInfo.vrr` says
+   * what came of it. A config can turn it on and off at any
    * time through `reconfigure()`, for example only while a fullscreen game
    * has focus.
    * 可変リフレッシュレート（アダプティブシンク、FreeSync、G-Sync Compatible）。
    * パネルは一定の間隔ではなく、フレームごとにそれを待って更新します。コネクターが
-   * `vrr_capable` を示す出力だけが対応し、切り替えにはモードセットを伴うことが
-   * あります。既定は `false`。フルスクリーンのゲームにフォーカスがある間だけなど、
+   * `vrr_capable` を示す出力だけが対応し、モードセットが必要な切り替えは行いません。
+   * 既定は `false`。結果は `OutputInfo.vrr` でわかります。フルスクリーンのゲームにフォーカスがある間だけなど、
    * `reconfigure()` でいつでも切り替えられます。
    */
   vrr?: boolean;
@@ -1675,6 +1688,8 @@ export interface OutputStateSnapshot {
    * HDMI コネクタのリンク能力。HDR 対応と実際に伝送できるかは別問題です。
    */
   hdmi?: HdmiLinkInfo;
+  /** Variable refresh rate on this output. / この出力の可変リフレッシュレート。 */
+  vrr?: OutputVrrState;
 }
 
 export interface OutputInfo extends OutputStateSnapshot {

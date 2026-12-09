@@ -287,8 +287,17 @@ Notes:
 With `vrr: true` the panel waits for each frame instead of refreshing at a fixed
 rate (adaptive sync, FreeSync, G-Sync Compatible), so games and video below the
 panel's refresh rate do not stutter. Tty only, and only on outputs whose
-connector reports `vrr_capable`; others log a warning and stay fixed. Switching
-it can cost a modeset on some drivers. Default `false`.
+connector reports `vrr_capable`; others log a warning and stay fixed. Default
+`false`.
+
+The switch rides the next frame's page flip rather than a commit of its own, so
+turning it on or off drops no frame. Where the driver refuses it, or where it
+would take a modeset (some laptop panels), the output stays fixed on that mode
+and the compositor does not try again until the mode or the connector changes;
+a frame the driver rejects with VRR on goes out without it, with the same
+result. `OutputInfo.vrr` says whether VRR is on and, if not, why: `"active"`,
+`"off"` (the config leaves it off), `"notCapable"`, `"rejected"` or
+`"needsModeset"`.
 
 ```ts
 display['DP-1'] = {vrr: true};

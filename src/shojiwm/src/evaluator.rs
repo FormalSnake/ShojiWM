@@ -8536,6 +8536,7 @@ COMPOSITOR.window.composition = () => <Box />;
             detected_subpixel: Default::default(),
             hdr_supported: false,
             hdmi: None,
+            vrr: Default::default(),
             position: OutputPositionSnapshot { x: 0, y: 0 },
             scale: 1.0,
             transform: Default::default(),

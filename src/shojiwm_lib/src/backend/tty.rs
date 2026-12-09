@@ -17,7 +17,6 @@ use smithay::{
         allocator::{Fourcc, format::FormatSet, gbm::GbmAllocator},
         drm::{
             DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode,
-            VrrSupport,
             compositor::{
                 CursorMoveOutcome, FrameError, FrameFlags, PrimaryPlaneElement, RenderFrameError,
             },
@@ -1086,9 +1085,17 @@ type GbmDrmOutput = DrmOutput<
     DrmDeviceFd,
 >;
 
+type GbmDrmCompositor = smithay::backend::drm::compositor::DrmCompositor<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    Option<smithay::desktop::utils::OutputPresentationFeedback>,
+    DrmDeviceFd,
+>;
+
 mod feedback;
 pub(crate) mod foreign_buffer;
 mod headless;
+mod vrr;
 pub(crate) use headless::{
     attach_headless_output, detach_headless_output, headless_output_mode_changed,
 };
@@ -1767,6 +1774,7 @@ struct SurfaceData {
     /// client commit must not be parked behind the estimated-vblank timer (see
     /// `queue_tty_redraws`).
     tearing_active: bool,
+    vrr: vrr::VrrSwitch,
     /// Whether the last real render assigned the cursor to the DRM cursor
     /// plane. Gates the cursor fast path: a position-only plane commit is
     /// meaningless while the cursor is composited into the primary plane.
@@ -2141,6 +2149,7 @@ impl SurfaceData {
             last_frame_time: None,
             supports_async_flip,
             tearing_active: false,
+            vrr: vrr::VrrSwitch::default(),
             cursor_on_plane: false,
             last_cursor_hotspot: Point::default(),
             cursor_move_pending: false,
@@ -4892,6 +4901,9 @@ fn submit_deferred_frame(
     };
     match submit_error {
         None => {
+            if note_vrr_rejection(surface) {
+                loop_handle.insert_idle(|state| state.sync_runtime_display_state());
+            }
             let now = Duration::from(state.clock.now());
             // A deadline-scheduled commit participates in the margin adaptation
             // (immediately-submitted frames do not — a late render, not the
@@ -8363,6 +8375,9 @@ fn render_surface_frame(
                             return Ok(RenderSurfaceOutcome::Skipped);
                         }
                         return Err(Box::new(err));
+                    }
+                    if note_vrr_rejection(surface) {
+                        loop_handle.insert_idle(|state| state.sync_runtime_display_state());
                     }
                 }
                 if animation_gap_debug_enabled() {
@@ -19021,15 +19036,17 @@ pub fn set_output_gamma(state: &ShojiWM, output: &Output, ramps: Option<&[u16]>)
 }
 
 /// Bring each DRM output's variable refresh rate in line with its `vrr`
-/// setting. A connector that does not report `vrr_capable` keeps it off.
+/// setting (see [`vrr::VrrSwitch`]), and publish the outputs again when one's
+/// VRR state changed.
 pub fn sync_output_vrr(state: &mut ShojiWM) {
-    for backend in state.tty_backends.values() {
+    let mut changed = false;
+    for backend in state.tty_backends.values_mut() {
         let connectors: HashMap<crtc::Handle, connector::Handle> = backend
             .drm_scanner
             .crtcs()
             .map(|(info, crtc)| (crtc, info.handle()))
             .collect();
-        for (crtc, surface) in backend.surfaces.iter() {
+        for (crtc, surface) in backend.surfaces.iter_mut() {
             let SurfaceTarget::Drm(drm_output) = &surface.target else {
                 continue;
             };
@@ -19042,28 +19059,56 @@ pub fn sync_output_vrr(state: &mut ShojiWM) {
                 .get(&name)
                 .and_then(|config| config.vrr)
                 .unwrap_or(false);
-            drm_output.with_compositor(|compositor| {
-                if compositor.vrr_enabled() == wanted {
-                    return;
-                }
-                if wanted {
-                    match compositor.vrr_supported(connector) {
-                        Ok(VrrSupport::Supported | VrrSupport::RequiresModeset) => {}
-                        Ok(VrrSupport::NotSupported) => {
-                            warn!(output = %name, "vrr requested, but the connector is not vrr_capable");
-                            return;
-                        }
-                        Err(error) => {
-                            warn!(output = %name, ?error, "could not read the connector's vrr support");
-                            return;
-                        }
-                    }
-                }
-                match compositor.use_vrr(wanted) {
-                    Ok(()) => info!(output = %name, vrr = wanted, "variable refresh rate set"),
-                    Err(error) => warn!(output = %name, vrr = wanted, ?error, "could not set vrr"),
-                }
+            let switch = &mut surface.vrr;
+            changed |= drm_output.with_compositor(|compositor| {
+                let target = vrr::VrrTarget::new(connector, compositor.pending_mode());
+                switch.sync(
+                    &name,
+                    wanted,
+                    target,
+                    &mut vrr::DrmVrr {
+                        compositor,
+                        connector,
+                    },
+                )
             });
         }
     }
+    if changed {
+        state.sync_runtime_display_state();
+    }
+}
+
+/// The VRR state of the DRM output `output_name`, `None` for another output.
+pub fn tty_output_vrr_state(
+    state: &ShojiWM,
+    output_name: &str,
+) -> Option<crate::ssd::OutputVrrState> {
+    state
+        .tty_backends
+        .values()
+        .flat_map(|backend| backend.surfaces.values())
+        .find(|surface| {
+            matches!(surface.target, SurfaceTarget::Drm(_)) && surface.output.name() == output_name
+        })
+        .map(|surface| surface.vrr.state())
+}
+
+/// After a queued frame: whether the compositor had to send it without VRR,
+/// which then stays off on this mode. Returns whether the VRR state changed.
+fn note_vrr_rejection(surface: &mut SurfaceData) -> bool {
+    let SurfaceTarget::Drm(drm_output) = &surface.target else {
+        return false;
+    };
+    let Some((error, mode)) = drm_output.with_compositor(|compositor: &mut GbmDrmCompositor| {
+        compositor
+            .take_vrr_rejection()
+            .map(|error| (error, compositor.pending_mode()))
+    }) else {
+        return false;
+    };
+    let name = surface.output.name();
+    surface
+        .vrr
+        .frame_rejected(&name, mode, &format!("{error:?}"))
 }

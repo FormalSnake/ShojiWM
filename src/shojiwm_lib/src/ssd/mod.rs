@@ -56,7 +56,7 @@ pub use window_model::{
     ManagedWindowAnimationSnapshot, ManagedWindowPointAnimationSnapshot,
     ManagedWindowPointSnapshot, ManagedWindowRectAnimationSnapshot, ManagedWindowRectSnapshot,
     ManagedWindowScalarAnimationSnapshot, ManagedWindowState, OutputModeSnapshot,
-    OutputPositionSnapshot, OutputSubpixelSnapshot, OutputTransformSnapshot,
+    OutputPositionSnapshot, OutputSubpixelSnapshot, OutputTransformSnapshot, OutputVrrState,
     PointerHitTargetSnapshot, PointerModifierStateSnapshot, PointerMoveEventSnapshot,
     PointerMovePointSnapshot, PopupParentKindSnapshot, TouchEventSnapshot, TouchPhaseSnapshot,
     TransformOrigin, WaylandLayerSnapshot, WaylandOutputSnapshot, WaylandPopupSnapshot,

@@ -84,6 +84,7 @@ fn output(name: &str) -> WaylandOutputSnapshot {
         detected_subpixel: Default::default(),
         hdr_supported: false,
         hdmi: None,
+        vrr: Default::default(),
     }
 }
 

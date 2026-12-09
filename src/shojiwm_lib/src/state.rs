@@ -3877,10 +3877,26 @@ impl ShojiWM {
                                 max_tmds_khz: link.max_tmds_khz,
                                 max_bandwidth_gbps: link.max_bandwidth_gbps(),
                             }),
+                        vrr: self.runtime_output_vrr_state(&name),
                     },
                 )
             })
             .collect()
+    }
+
+    fn runtime_output_vrr_state(&self, name: &str) -> crate::ssd::OutputVrrState {
+        crate::backend::tty::tty_output_vrr_state(self, name).unwrap_or_else(|| {
+            let wanted = self
+                .runtime_output_configs
+                .get(name)
+                .and_then(|config| config.vrr)
+                .unwrap_or(false);
+            if wanted {
+                crate::ssd::OutputVrrState::NotCapable
+            } else {
+                crate::ssd::OutputVrrState::Off
+            }
+        })
     }
 
     pub(crate) fn runtime_connected_outputs(&self) -> Vec<Output> {
