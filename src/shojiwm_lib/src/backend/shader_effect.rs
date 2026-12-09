@@ -1234,6 +1234,21 @@ struct EffectPipelineCache {
 #[derive(Debug, Default)]
 pub(crate) struct EffectInstancePipelineCache {
     pipelines: Vec<(ContextId<GlesTexture>, EffectPipelineCache)>,
+    /// The output's last framebuffer backdrop result, for a capture rendered
+    /// after it in the same frame (screencopy, image copy). Those render into
+    /// a damage tracker of their own and would run the pipeline again, and a
+    /// second run takes the pooled targets the output's result still lives in.
+    last_backdrop: Option<LastBackdrop>,
+}
+
+#[derive(Debug)]
+struct LastBackdrop {
+    context: ContextId<GlesTexture>,
+    commit: CommitCounter,
+    capture_size: Size<i32, Buffer>,
+    dst_size: Size<i32, Physical>,
+    texture: GlesTexture,
+    sample_src: Option<Rectangle<f64, Buffer>>,
 }
 
 impl EffectInstancePipelineCache {
@@ -2417,6 +2432,25 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
             // every swapchain buffer and allocating them again: with video memory full, a
             // missing blur would cost the frame. Without a capture the element draws nothing.
             let scratch_size = (render_transform != Transform::Normal).then_some(blit_size);
+            // A damage tracker that has never captured is a one-off render
+            // of a frame the output already drew: it gets the output's result.
+            if inner.framebuffer.is_none() {
+                let context = renderer.context_id();
+                let pipeline = self
+                    .pipeline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(last) = pipeline.last_backdrop.as_ref().filter(|last| {
+                    last.context == context
+                        && last.commit == self.commit_counter
+                        && last.capture_size == size
+                        && last.dst_size == dst.size
+                }) {
+                    inner.rendered = Some(last.texture.clone());
+                    inner.sample_src = last.sample_src;
+                    return Ok(());
+                }
+            }
             if let Err(err) =
                 ensure_backdrop_capture_textures(renderer, &mut inner, size, scratch_size)
             {
@@ -2553,11 +2587,11 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
         };
         let mut guard = frame.renderer();
         let renderer = guard.as_mut();
-        let mut pipeline = self
+        let mut instance = self
             .pipeline
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pipeline = pipeline.begin_frame(renderer);
+        let pipeline = instance.begin_frame(renderer);
         let result = if let Some((layer_source, signature)) = self.layer_source.clone() {
             apply_effect_pipeline_cached_with_layer_source_and_finish_mode(
                 renderer,
@@ -2607,6 +2641,14 @@ impl RenderElement<GlesRenderer> for StableBackdropFramebufferElement {
                 } else {
                     Some(Rectangle::from_size(texture.size().to_f64()))
                 };
+                instance.last_backdrop = Some(LastBackdrop {
+                    context: renderer.context_id(),
+                    commit: self.commit_counter,
+                    capture_size: size,
+                    dst_size: dst.size,
+                    texture: texture.clone(),
+                    sample_src: inner.sample_src,
+                });
                 inner.rendered = Some(texture);
             }
             Err(err) => {
