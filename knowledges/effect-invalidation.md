@@ -161,3 +161,28 @@ invalidate: {
 - 下にあるが effect に影響しない damage
 
 では cache reuse しやすくなります。
+
+## Layer の blur region
+
+layer rule の effect は、surface が `ext_background_effect_v1` で region を
+渡していればその rect 群だけに描かれます (bounding box ではありません)。
+region は `WaylandLayerSnapshot.blurRegion` として rule に渡ります。
+
+- surface の opaque region が覆う部分は rect から引かれます。
+  後ろが見えない場所を blur しても何も変わらないためです。
+- effect が `layerSource` を読まなくなった時点で、その layer の
+  layer source capture は捨てられます。
+
+## 同じ frame の二度目の render
+
+screencopy / image copy は output の直後に同じ frame をもう一度 render します。
+backdrop pipeline の target は pool されているので、そこで pipeline を
+もう一度回すと output の結果 texture が上書きされ、画面の blur が黒くなります。
+そのため一度きりの damage tracker からの capture は、context / commit /
+size が一致すれば output が直前に描いた backdrop をそのまま使います。
+
+## Idle 時の解放
+
+tty では layer の framebuffer effect state も GPU memory ledger に載ります。
+mapped のままでも blur する rect が無い layer は `IDLE_GRACE` の後に
+backdrop pipeline の target を手放し、次に描く時に作り直します。

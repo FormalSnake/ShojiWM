@@ -649,6 +649,18 @@ fn note_effect_state_drawn(window_id: &str, state_key: &str, output: &str) {
     );
 }
 
+/// A layer's framebuffer backdrop blur targets, kept in
+/// `layer_framebuffer_effect_states` under `state_key`, were drawn.
+fn note_layer_effect_state_drawn(state_key: &str, output: &str) {
+    crate::backend::gpu_memory::note_drawn(
+        &format!("layer-effect-state:{state_key}"),
+        output,
+        || crate::backend::gpu_memory::CacheOwner::LayerEffectState {
+            state_key: state_key.to_owned(),
+        },
+    );
+}
+
 fn handle_allocation_failure(
     surface: &mut SurfaceData,
     loop_handle: &LoopHandle<'_, ShojiWM>,
@@ -797,6 +809,11 @@ fn release_undrawn_caches(state: &mut ShojiWM, grace: Duration, only: Option<&st
                     effect.release_backdrop_pipeline();
                 }
             }
+            CacheOwner::LayerEffectState { state_key } => {
+                if let Some(effect) = state.layer_framebuffer_effect_states.get_mut(state_key) {
+                    effect.release_backdrop_pipeline();
+                }
+            }
             CacheOwner::CloseSnapshot { window_id } => {
                 // A closing window's copy has moved to `closing_window_snapshots`; whatever
                 // is under its id now belongs to the animation.
@@ -861,6 +878,10 @@ fn gpu_memory_report(state: &mut ShojiWM) -> crate::backend::gpu_memory::MemoryR
                                 state_key,
                             } => decoration(state, window_id)
                                 .and_then(|decoration| decoration.shader_cache.get(state_key))
+                                .map_or(0, |effect| effect.backdrop_pipeline_bytes()),
+                            CacheOwner::LayerEffectState { state_key } => state
+                                .layer_framebuffer_effect_states
+                                .get(state_key)
                                 .map_or(0, |effect| effect.backdrop_pipeline_bytes()),
                             _ => 0,
                         }
@@ -13282,11 +13303,15 @@ fn configured_background_framebuffer_effect_elements_for_layer(
     let layer_id = crate::ssd::layer_runtime_id(layer_surface);
     // `{id}@` first, so the live-layer sweep and layer_destroyed can drop it.
     let stable_key = format!("{}@layer-top-framebuffer@{}", layer_id, output.name());
+    let rects = protocol_background_effect_rects_for_layer(output, layer_surface);
+    if !rects.is_empty() {
+        note_layer_effect_state_drawn(&stable_key, &output.name());
+    }
     Ok(
         crate::backend::shader_effect::framebuffer_backdrop_element_for_output_rects(
             renderer,
             states.entry(stable_key).or_default(),
-            &protocol_background_effect_rects_for_layer(output, layer_surface),
+            &rects,
             effect_config.effect.clone(),
             output_geo,
             scale,
@@ -13325,6 +13350,7 @@ fn custom_background_framebuffer_effect_elements_for_layer(
     let layer_id = crate::ssd::layer_runtime_id(layer_surface);
     // `{id}@` first, so the live-layer sweep and layer_destroyed can drop it.
     let stable_key = format!("{}@layer-behind-framebuffer@{}", layer_id, output.name());
+    note_layer_effect_state_drawn(&stable_key, &output.name());
     let state = states.entry(stable_key.clone()).or_default();
     if matches!(
         slot.effect.invalidate_policy(),

@@ -348,15 +348,16 @@ pub fn layer_blur_region(
 /// draw behind.
 ///
 /// Both regions are double-buffered surface state, so they switch on the same
-/// commit as the buffer they describe.
+/// commit as the buffer they describe. What the surface's opaque region covers
+/// is left out: nothing behind it shows.
 pub fn layer_effect_region_rects(
     layer_surface: &LayerSurface,
     layer_rect: crate::ssd::LogicalRect,
     region: crate::ssd::EffectRegion,
     outsets: crate::ssd::EffectOutsets,
 ) -> Vec<crate::ssd::LogicalRect> {
-    if region == crate::ssd::EffectRegion::BlurRegion {
-        return layer_blur_region(layer_surface, layer_rect.width, layer_rect.height)
+    let rects = if region == crate::ssd::EffectRegion::BlurRegion {
+        layer_blur_region(layer_surface, layer_rect.width, layer_rect.height)
             .unwrap_or_default()
             .into_iter()
             .map(|rect| {
@@ -367,22 +368,59 @@ pub fn layer_effect_region_rects(
                     rect.height,
                 )
             })
-            .collect();
-    }
-    layer_effect_region_bounds(layer_surface, layer_rect, region)
-        .map(|rect| {
-            vec![crate::ssd::LogicalRect::new(
-                rect.x.saturating_sub(outsets.left),
-                rect.y.saturating_sub(outsets.top),
-                rect.width
-                    .saturating_add(outsets.left)
-                    .saturating_add(outsets.right),
-                rect.height
-                    .saturating_add(outsets.top)
-                    .saturating_add(outsets.bottom),
-            )]
-        })
-        .unwrap_or_default()
+            .collect()
+    } else {
+        layer_effect_region_bounds(layer_surface, layer_rect, region)
+            .map(|rect| {
+                vec![crate::ssd::LogicalRect::new(
+                    rect.x.saturating_sub(outsets.left),
+                    rect.y.saturating_sub(outsets.top),
+                    rect.width
+                        .saturating_add(outsets.left)
+                        .saturating_add(outsets.right),
+                    rect.height
+                        .saturating_add(outsets.top)
+                        .saturating_add(outsets.bottom),
+                )]
+            })
+            .unwrap_or_default()
+    };
+    let opaque = with_states(layer_surface.wl_surface(), |states| {
+        states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .current()
+            .opaque_region
+            .clone()
+    });
+    let Some(opaque) = opaque else {
+        return rects;
+    };
+    let opaque = region_rects_within_bounds(
+        &opaque,
+        crate::ssd::LogicalRect::new(0, 0, layer_rect.width, layer_rect.height),
+    );
+    rects_less_opaque(rects, layer_rect, &opaque)
+}
+
+/// `rects` less the surface-local `opaque` rects of the surface at `layer_rect`.
+fn rects_less_opaque(
+    rects: Vec<crate::ssd::LogicalRect>,
+    layer_rect: crate::ssd::LogicalRect,
+    opaque: &[crate::ssd::LogicalRect],
+) -> Vec<crate::ssd::LogicalRect> {
+    opaque.iter().fold(rects, |rects, covered| {
+        let covered = crate::ssd::LogicalRect::new(
+            layer_rect.x + covered.x,
+            layer_rect.y + covered.y,
+            covered.width,
+            covered.height,
+        );
+        rects
+            .into_iter()
+            .flat_map(|rect| subtract_logical_rect(rect, covered))
+            .collect()
+    })
 }
 
 /// The global logical bounds that a layer's backdrop `behind` effect covers for
@@ -1380,6 +1418,18 @@ mod alpha_modifier_tests {
 #[cfg(test)]
 mod region_bounds_tests {
     use super::*;
+
+    #[test]
+    fn an_opaque_region_takes_its_part_out_of_the_blur() {
+        let rect = |x, y, w, h| crate::ssd::LogicalRect::new(x, y, w, h);
+        let layer = rect(100, 50, 300, 200);
+        let card = vec![rect(110, 60, 280, 180)];
+        assert!(rects_less_opaque(card.clone(), layer, &[rect(0, 0, 300, 200)]).is_empty());
+        let left = rects_less_opaque(card.clone(), layer, &[rect(10, 10, 140, 180)]);
+        assert_eq!(left.iter().map(|r| r.width * r.height).sum::<i32>(), 140 * 180);
+        assert!(left.iter().all(|r| r.x >= 250));
+        assert_eq!(rects_less_opaque(card.clone(), layer, &[]), card);
+    }
 
     fn region(rects: &[(RectangleKind, (i32, i32, i32, i32))]) -> RegionAttributes {
         RegionAttributes {

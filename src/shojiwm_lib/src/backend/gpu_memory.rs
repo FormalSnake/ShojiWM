@@ -44,6 +44,10 @@ pub enum CacheOwner {
     },
     /// A window's close-animation copy in `live_window_snapshots`.
     CloseSnapshot { window_id: String },
+    /// A layer's framebuffer backdrop blur targets: its key in
+    /// `layer_framebuffer_effect_states`. A layer that stays mapped with
+    /// nothing to blur (a closed card's empty region) would keep them.
+    LayerEffectState { state_key: String },
 }
 
 #[derive(Debug, Clone, Copy)]

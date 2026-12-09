@@ -189,6 +189,7 @@ impl ShaderEffectElementState {
     pub fn release_backdrop_pipeline(&mut self) {
         self.backdrop_pipeline = Arc::default();
         self.layer_source = None;
+        self.commit_counter.increment();
     }
 
     pub fn backdrop_pipeline_bytes(&self) -> u64 {
