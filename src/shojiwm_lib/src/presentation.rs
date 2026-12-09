@@ -62,6 +62,24 @@ pub fn area_primary_scanout_compare<'a>(
     }
 }
 
+/// Of two or more outputs, the awake one with the highest refresh.
+pub(crate) fn fastest_awake_output(outputs: Vec<Output>, powered_off: impl Fn(&str) -> bool) -> Option<Output> {
+    if outputs.len() < 2 {
+        return None;
+    }
+    outputs
+        .into_iter()
+        .filter(|output| !powered_off(&output.name()))
+        .max_by_key(|output| output.current_mode().map_or(0, |mode| mode.refresh))
+}
+
+/// Where a surface's frame callbacks come from: the pacing output while it
+/// was drawn somewhere, else its primary. One drawn nowhere has no primary
+/// and stays on the throttle.
+fn paced_output<'a>(primary: Option<&'a Output>, pace: Option<&'a Output>) -> Option<&'a Output> {
+    primary.and(pace).or(primary)
+}
+
 fn prefer_next_primary_scanout_compare<'a>(
     _current_output: &'a smithay::output::Output,
     _current_state: &RenderElementState,
@@ -500,6 +518,7 @@ pub fn take_presentation_feedback(
     space: &Space<Window>,
     session_lock_surface: Option<&LockSurface>,
     render_element_states: &RenderElementStates,
+    pace: impl Fn(&Window) -> Option<Output>,
 ) -> OutputPresentationFeedback {
     let mut output_presentation_feedback = OutputPresentationFeedback::new(output);
 
@@ -507,9 +526,16 @@ pub fn take_presentation_feedback(
         if space.outputs_for_element(window).contains(output)
             || window_had_presented_surface(window, render_element_states)
         {
+            let pace = pace(window);
             window.take_presentation_feedback(
                 &mut output_presentation_feedback,
-                surface_primary_scanout_output,
+                |surface, states| {
+                    paced_output(
+                        surface_primary_scanout_output(surface, states).as_ref(),
+                        pace.as_ref(),
+                    )
+                    .cloned()
+                },
                 |surface, _| {
                     surface_presentation_feedback_flags_from_states(
                         surface,
@@ -567,6 +593,15 @@ impl ShojiWM {
                 f(surface, states);
             });
         }
+    }
+
+    /// The output that paces a window on several: the awake one with the
+    /// highest refresh, as Umbriel's scene does. The primary output stays
+    /// the one with the most of the window, for its scale.
+    fn pacing_output_for_window(&self, window: &Window) -> Option<Output> {
+        fastest_awake_output(self.space.outputs_for_element(window), |name| {
+            self.output_powered_off(name)
+        })
     }
 
     fn window_frame_processing_applies_to_output(&self, window: &Window, output: &Output) -> bool {
@@ -677,11 +712,12 @@ impl ShojiWM {
             "primary-only",
         );
 
-        let should_send =
+        let send =
             |surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-             states: &smithay::wayland::compositor::SurfaceData| {
+             states: &smithay::wayland::compositor::SurfaceData,
+             pace: Option<&Output>| {
                 let current_primary_output = surface_primary_scanout_output(surface, states);
-                if current_primary_output.as_ref() != Some(output) {
+                if paced_output(current_primary_output.as_ref(), pace) != Some(output) {
                     return None;
                 }
 
@@ -705,9 +741,15 @@ impl ShojiWM {
                 Some(output.clone())
             };
 
+        let should_send =
+            |surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+             states: &smithay::wayland::compositor::SurfaceData| send(surface, states, None);
         self.space.elements().for_each(|window| {
             if self.window_frame_processing_applies_to_output(window, output) {
-                window.send_frame(output, time, throttle, should_send);
+                let pace = self.pacing_output_for_window(window);
+                window.send_frame(output, time, throttle, |surface, states| {
+                    send(surface, states, pace.as_ref())
+                });
             }
         });
 
@@ -759,9 +801,10 @@ impl ShojiWM {
         let callback_count = std::cell::Cell::new(0usize);
         self.log_mpv_pending_surface_callbacks(output, time, frame_callback_sequence, "all");
 
-        let should_send =
+        let send =
             |surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-             states: &smithay::wayland::compositor::SurfaceData| {
+             states: &smithay::wayland::compositor::SurfaceData,
+             pace: Option<&Output>| {
                 let current_primary_output = surface_primary_scanout_output(surface, states);
                 if throttle_debug {
                     info!(
@@ -771,7 +814,7 @@ impl ShojiWM {
                         "send_frame: surface primary check",
                     );
                 }
-                if current_primary_output.as_ref() != Some(output) {
+                if paced_output(current_primary_output.as_ref(), pace) != Some(output) {
                     // primary is None or different output — Smithay throttle will decide
                     if throttle_debug {
                         info!(
@@ -803,9 +846,15 @@ impl ShojiWM {
                 Some(output.clone())
             };
 
+        let should_send =
+            |surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+             states: &smithay::wayland::compositor::SurfaceData| send(surface, states, None);
         self.space.elements().for_each(|window| {
             if self.window_frame_processing_applies_to_output(window, output) {
-                window.send_frame(output, time, throttle, should_send);
+                let pace = self.pacing_output_for_window(window);
+                window.send_frame(output, time, throttle, |surface, states| {
+                    send(surface, states, pace.as_ref())
+                });
             }
         });
 
@@ -1489,6 +1538,39 @@ mod composition_tests {
         target.clear_presentation();
         assert!(target.presented_sources().states.is_empty());
         assert!(target.effective_output_states().states.is_empty());
+    }
+
+    #[test]
+    fn a_window_on_two_outputs_is_paced_by_the_faster_awake_one() {
+        let at = |name: &str, refresh: i32| {
+            let output = output(name);
+            output.change_current_state(
+                Some(smithay::output::Mode {
+                    size: (100, 100).into(),
+                    refresh,
+                }),
+                None,
+                None,
+                None,
+            );
+            output
+        };
+        let (slow, fast) = (at("slow", 60000), at("fast", 144000));
+        let awake = |_: &str| false;
+        assert_eq!(fastest_awake_output(vec![slow.clone()], awake), None);
+        assert_eq!(
+            fastest_awake_output(vec![slow.clone(), fast.clone()], awake),
+            Some(fast.clone())
+        );
+        assert_eq!(
+            fastest_awake_output(vec![slow.clone(), fast.clone()], |name| name == "fast"),
+            Some(slow.clone())
+        );
+        // Drawn on the slow one, it is paced by the fast one; drawn nowhere,
+        // by nothing.
+        assert_eq!(paced_output(Some(&slow), Some(&fast)), Some(&fast));
+        assert_eq!(paced_output(Some(&slow), None), Some(&slow));
+        assert_eq!(paced_output(None, Some(&fast)), None);
     }
 
     #[test]

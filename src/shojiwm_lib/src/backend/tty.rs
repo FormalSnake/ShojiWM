@@ -8688,6 +8688,12 @@ fn render_surface_frame(
                 &state.space,
                 session_lock_surface_for_output.as_ref(),
                 effective_render_states,
+                |window| {
+                    crate::presentation::fastest_awake_output(
+                        state.space.outputs_for_element(window),
+                        |name| state.powered_off_outputs.contains_key(name),
+                    )
+                },
             );
             // Edge-triggered "tearing engaged/disengaged" log (kept as a normal operational
             // log; see `note_tearing_transition`).

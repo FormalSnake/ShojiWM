@@ -1552,6 +1552,7 @@ pub fn init_winit(
                                                 .session_lock_surface_for_output(&output)
                                                 .as_ref(),
                                             &effective_render_states,
+                                            |_| None,
                                         );
                                     output_presentation_feedback.presented::<Duration, Monotonic>(
                                         frame_time,
